@@ -18,19 +18,40 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.0.3", features = [] }
 
 [dependencies]
-tauri = { version = "2.10.3", features = [] }
+async-trait = "0.1"
+base64 = "0.22"
+blake3 = "1"
+chrono = { version = "0.4", features = ["serde"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+mime_guess = "2"
+nom-exif = "3.6.1"
+notify = "8.2"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled", "chrono"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri-plugin-shell = "2"
-tauri-plugin-process = "2.3.1"
-
-# --- Backend (all cross-platform, no system libs required) ---
-# SQLite compiled in (`bundled`) so there is nothing to install on Win/macOS.
-rusqlite = { version = "0.32", features = ["bundled"] }
-# rustls (not native-tls/OpenSSL) keeps the HTTP client free of system deps.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-walkdir = "2"
+# Retained only to migrate prototype v1 vec0 tables into sqlite-vector BLOB tables.
+sqlite-vec = "0.1.9"
+tauri = { version = "2.10.3", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
 thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+walkdir = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [features]
 # This feature is used for production builds or when a dev server is not specified, DO NOT REMOVE!!

@@ -1,27 +1,1532 @@
-import env from "@/config/env";
-import BuiltWith from "@/features/built-with";
-import GithubStarButton from "@/features/github-star-button";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { listen } from "@tauri-apps/api/event";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  CircleStop,
+  FileQuestion,
+  Folder,
+  FolderPlus,
+  Image as ImageIcon,
+  LoaderCircle,
+  Music,
+  Play,
+  RefreshCw,
+  Search,
+  Settings,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
+import { type FormEvent, useEffect, useMemo, useState } from "react";
+import {
+  type AppStatus,
+  api,
+  type CredentialStatus,
+  type EmbeddingBatchJob,
+  errorMessage,
+  type MediaRuntimeInfo,
+  type MediaSummary,
+  type MediaType,
+  type Operation,
+  type Page,
+  type SearchResponse,
+  type Source,
+  thumbnailSource,
+} from "@/lib/recall-api";
+
+type LibraryFilter = "all" | MediaType;
 
 export function HomePage() {
+  const queryClient = useQueryClient();
+  const [selectedSource, setSelectedSource] = useState<string | undefined>();
+  const [showMissing, setShowMissing] = useState(false);
+  const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
+  const [queryText, setQueryText] = useState("");
+  const [activeQuery, setActiveQuery] = useState("");
+  const [selectedItem, setSelectedItem] = useState<MediaSummary | null>(null);
+  const [selectedStartMs, setSelectedStartMs] = useState<number | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [sourceToRemove, setSourceToRemove] = useState<Source | null>(null);
+
+  const status = useQuery({ queryKey: ["status"], queryFn: api.status });
+  const embeddingSettings = resolvedEmbeddingSettings(status.data);
+  const sources = useQuery({ queryKey: ["sources"], queryFn: api.sources });
+  const operations = useQuery({
+    queryKey: ["operations"],
+    queryFn: api.operations,
+  });
+  const embeddingBatches = useQuery({
+    queryKey: ["embedding-batches"],
+    queryFn: api.embeddingBatches,
+    refetchInterval: 30_000,
+  });
+  const mediaType = libraryFilter === "all" ? undefined : libraryFilter;
+  const media = useQuery({
+    queryKey: ["media", selectedSource, mediaType, showMissing],
+    queryFn: () => loadLibraryMedia(showMissing, selectedSource, mediaType),
+  });
+  const searchResults = useQuery({
+    queryKey: ["search", activeQuery, mediaType],
+    queryFn: () => api.search(activeQuery, mediaType),
+    enabled: activeQuery.length > 0 && !showMissing,
+  });
+
+  useEffect(() => {
+    let disposed = false;
+    const subscriptions = Promise.all([
+      listen<Operation>("operation://progress", () => {
+        queryClient.invalidateQueries({ queryKey: ["operations"] });
+        queryClient.invalidateQueries({ queryKey: ["media"] });
+      }),
+      listen<Operation>("operation://completed", () => {
+        queryClient.invalidateQueries();
+      }),
+      listen<Operation>("operation://failed", () => {
+        queryClient.invalidateQueries();
+      }),
+      listen<string>("catalog://item-ready", () => {
+        queryClient.invalidateQueries({ queryKey: ["media"] });
+      }),
+      listen<string>("catalog://asset-updated", () => {
+        queryClient.invalidateQueries({ queryKey: ["media"] });
+        queryClient.invalidateQueries({ queryKey: ["search"] });
+      }),
+      listen<string>("catalog://source-reconciled", () => {
+        queryClient.invalidateQueries({ queryKey: ["sources"] });
+        queryClient.invalidateQueries({ queryKey: ["media"] });
+      }),
+      listen<number>("embedding-batches://updated", () => {
+        queryClient.invalidateQueries({ queryKey: ["embedding-batches"] });
+        queryClient.invalidateQueries({ queryKey: ["media"] });
+        queryClient.invalidateQueries({ queryKey: ["search"] });
+      }),
+    ]);
+    return () => {
+      disposed = true;
+      subscriptions.then((unlisteners) => {
+        if (disposed) {
+          for (const unlisten of unlisteners) {
+            unlisten();
+          }
+        }
+      });
+    };
+  }, [queryClient]);
+
+  const addSource = useMutation({
+    mutationFn: async () => {
+      const path = await api.chooseFolder();
+      if (!path) {
+        return null;
+      }
+      const source = await api.addSource(path);
+      await api.scanSource(source.id);
+      return source;
+    },
+    onSuccess: (source) => {
+      if (source) {
+        setSelectedSource(source.id);
+      }
+      queryClient.invalidateQueries();
+    },
+  });
+  const rescanSource = useMutation({
+    mutationFn: (sourceId: string) => api.scanSource(sourceId),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: ["operations"] }),
+  });
+  const removeSource = useMutation({
+    mutationFn: (sourceId: string) => api.removeSource(sourceId),
+    onSuccess: () => {
+      setSelectedSource(undefined);
+      setSourceToRemove(null);
+      queryClient.invalidateQueries();
+    },
+  });
+
+  const items = useMemo(
+    () =>
+      resolveVisibleItems(
+        showMissing,
+        activeQuery,
+        searchResults.data,
+        media.data
+      ),
+    [activeQuery, media.data, searchResults.data, showMissing]
+  );
+  const contentHeader = resolveContentHeader(
+    showMissing,
+    activeQuery,
+    sources.data,
+    selectedSource,
+    searchResults.data?.results.length ?? 0,
+    media.data?.total ?? 0
+  );
+  const credentialStatus = status.data?.credentialStatus;
+  const isConfigured = credentialStatus === "configured";
+  const activeOperation = operations.data?.find(
+    (operation) => operation.status === "running"
+  );
+  const retryableOperation = operations.data?.find(
+    (operation) => operation.status !== "running" && operation.failedItems > 0
+  );
+  const activeEmbeddingBatch = embeddingBatches.data?.find(
+    (batch) =>
+      !["completed", "failed", "canceled", "expired"].includes(batch.state)
+  );
+
+  function submitSearch(event: FormEvent) {
+    event.preventDefault();
+    setActiveQuery(queryText.trim());
+  }
+
   return (
-    <div className="flex h-screen">
-      <div className="m-auto space-y-3 text-center">
-        <div className="space-y-3">
-          <BuiltWith />
-          <h1 className="items-center text-3xl">
-            Welcome to Tauri React template!
-          </h1>
-          <p>
-            This template is a starting point for building Tauri apps with Vite,
-            React, and Tailwind CSS.
-          </p>
-          <p>Env variable: {env.API_URL}</p>
+    <main className="recall-shell">
+      <Sidebar
+        addingSource={addSource.isPending}
+        configured={isConfigured}
+        mediaCount={status.data?.mediaCount ?? 0}
+        onAddSource={() => addSource.mutate()}
+        onOpenSettings={() => setShowSettings(true)}
+        onRemoveSource={setSourceToRemove}
+        onSelectMissing={() => {
+          setActiveQuery("");
+          setSelectedSource(undefined);
+          setShowMissing(true);
+        }}
+        onSelectSource={(sourceId) => {
+          setSelectedSource(sourceId);
+          setShowMissing(false);
+        }}
+        selectedSource={selectedSource}
+        showMissing={showMissing}
+        sources={sources.data ?? []}
+        sourcesLoading={sources.isLoading}
+      />
+
+      <section className="workspace">
+        <header className="topbar">
+          <form className="search-box" onSubmit={submitSearch}>
+            {searchResults.isFetching ? (
+              <LoaderCircle className="spin" size={18} />
+            ) : (
+              <Search size={18} />
+            )}
+            <input
+              aria-label="Search your media"
+              onChange={(event) => setQueryText(event.target.value)}
+              placeholder="Describe a scene, sound, artist, date, or folder…"
+              value={queryText}
+            />
+            {activeQuery ? (
+              <button
+                aria-label="Clear search"
+                onClick={() => {
+                  setActiveQuery("");
+                  setQueryText("");
+                }}
+                type="button"
+              >
+                <X size={16} />
+              </button>
+            ) : (
+              <kbd>Enter</kbd>
+            )}
+          </form>
+          <button
+            className="primary-button"
+            disabled={!isConfigured || addSource.isPending}
+            onClick={() => addSource.mutate()}
+            type="button"
+          >
+            {addSource.isPending ? (
+              <LoaderCircle className="spin" size={16} />
+            ) : (
+              <FolderPlus size={16} />
+            )}
+            Add folder
+          </button>
+        </header>
+
+        <OperationArea
+          active={activeOperation}
+          batch={activeEmbeddingBatch}
+          retryable={retryableOperation}
+        />
+        {addSource.error ? <ErrorBanner error={addSource.error} /> : null}
+        <PartialSearchNotice
+          active={Boolean(activeQuery)}
+          incomplete={Boolean(searchResults.data?.incomplete)}
+        />
+
+        <div className="content-header">
+          <div>
+            <p className="eyebrow">{contentHeader.eyebrow}</p>
+            <h1>{contentHeader.title}</h1>
+            <p>{contentHeader.subtitle}</p>
+          </div>
+          <div className="header-actions">
+            {selectedSource ? (
+              <button
+                className="rescan-button"
+                disabled={Boolean(activeOperation) || rescanSource.isPending}
+                onClick={() => rescanSource.mutate(selectedSource)}
+                type="button"
+              >
+                <RefreshCw
+                  className={rescanSource.isPending ? "spin" : ""}
+                  size={13}
+                />
+                Rescan
+              </button>
+            ) : null}
+            <fieldset aria-label="Media type filter" className="segmented">
+              {(["all", "image", "video", "audio"] as const).map((filter) => (
+                <button
+                  className={libraryFilter === filter ? "active" : ""}
+                  key={filter}
+                  onClick={() => setLibraryFilter(filter)}
+                  type="button"
+                >
+                  {filterLabel(filter)}
+                </button>
+              ))}
+            </fieldset>
+          </div>
         </div>
-        <GithubStarButton />
+
+        <MediaContent
+          configured={isConfigured}
+          error={activeQuery ? searchResults.error : media.error}
+          items={items}
+          loading={activeQuery ? searchResults.isLoading : media.isLoading}
+          onAdd={() => addSource.mutate()}
+          onConfigure={() => setShowSettings(true)}
+          onOpen={(item) => {
+            setSelectedItem(item);
+            setSelectedStartMs(
+              searchResults.data?.results
+                .find((result) => result.item.id === item.id)
+                ?.matches?.find((match) => match.startMs !== null)?.startMs ??
+                null
+            );
+          }}
+        />
+      </section>
+
+      <WorkspaceDialogs
+        credentialStatus={credentialStatus}
+        embeddingDimensionOptions={embeddingSettings.options}
+        embeddingDimensions={embeddingSettings.dimensions}
+        items={items}
+        mediaRuntime={status.data?.mediaRuntime}
+        onCloseSettings={() => setShowSettings(false)}
+        onCloseViewer={() => {
+          setSelectedItem(null);
+          setSelectedStartMs(null);
+        }}
+        onConfirmRemove={(sourceId) => removeSource.mutate(sourceId)}
+        onDismissRemove={() => setSourceToRemove(null)}
+        onSelectItem={(item) => {
+          setSelectedItem(item);
+          setSelectedStartMs(null);
+        }}
+        removePending={removeSource.isPending}
+        selectedItem={selectedItem}
+        selectedStartMs={selectedStartMs}
+        showSettings={showSettings}
+        sourceToRemove={sourceToRemove}
+      />
+    </main>
+  );
+}
+
+function resolvedEmbeddingSettings(status: AppStatus | undefined) {
+  return {
+    dimensions: status?.embeddingDimensions ?? 768,
+    options: status?.embeddingDimensionOptions ?? [768, 1536, 3072],
+  };
+}
+
+function WorkspaceDialogs({
+  credentialStatus,
+  embeddingDimensionOptions,
+  embeddingDimensions,
+  mediaRuntime,
+  items,
+  onCloseSettings,
+  onCloseViewer,
+  onConfirmRemove,
+  onDismissRemove,
+  onSelectItem,
+  removePending,
+  selectedItem,
+  selectedStartMs,
+  showSettings,
+  sourceToRemove,
+}: {
+  credentialStatus: CredentialStatus | undefined;
+  embeddingDimensionOptions: number[];
+  embeddingDimensions: number;
+  mediaRuntime: MediaRuntimeInfo | undefined;
+  items: MediaSummary[];
+  onCloseSettings: () => void;
+  onCloseViewer: () => void;
+  onConfirmRemove: (sourceId: string) => void;
+  onDismissRemove: () => void;
+  onSelectItem: (item: MediaSummary | null) => void;
+  removePending: boolean;
+  selectedItem: MediaSummary | null;
+  selectedStartMs: number | null;
+  showSettings: boolean;
+  sourceToRemove: Source | null;
+}) {
+  const configured = credentialStatus === "configured";
+
+  return (
+    <>
+      {credentialStatus === "missing" || showSettings ? (
+        <SettingsDialog
+          configured={configured}
+          dismissible={credentialStatus !== "missing"}
+          embeddingDimensionOptions={embeddingDimensionOptions}
+          embeddingDimensions={embeddingDimensions}
+          mediaRuntime={mediaRuntime}
+          onClose={onCloseSettings}
+        />
+      ) : null}
+      {selectedItem ? (
+        <Viewer
+          initialStartMs={selectedStartMs}
+          item={selectedItem}
+          onClose={onCloseViewer}
+          onNext={() => onSelectItem(adjacentItem(items, selectedItem.id, 1))}
+          onPrevious={() =>
+            onSelectItem(adjacentItem(items, selectedItem.id, -1))
+          }
+          showNavigation={items.length > 1}
+        />
+      ) : null}
+      {sourceToRemove ? (
+        <RemoveSourceDialog
+          onCancel={onDismissRemove}
+          onConfirm={() => onConfirmRemove(sourceToRemove.id)}
+          pending={removePending}
+          source={sourceToRemove}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function OperationArea({
+  active,
+  batch,
+  retryable,
+}: {
+  active: Operation | undefined;
+  batch: EmbeddingBatchJob | undefined;
+  retryable: Operation | undefined;
+}) {
+  if (active) {
+    return <OperationBanner operation={active} />;
+  }
+  if (retryable) {
+    return <RetryOperationBanner operation={retryable} />;
+  }
+  if (batch) {
+    return <EmbeddingBatchBanner batch={batch} />;
+  }
+  return null;
+}
+
+function EmbeddingBatchBanner({ batch }: { batch: EmbeddingBatchJob }) {
+  const awaitingProvider = ["submitting", "submitted", "uncertain"].includes(
+    batch.state
+  );
+  return (
+    <div className="operation-banner">
+      <LoaderCircle className="spin" size={18} />
+      <div>
+        <strong>Finishing embeddings in the background</strong>
+        <span>
+          {batch.requestCount.toLocaleString()} items ·{" "}
+          {batch.mode.toUpperCase()} ·{" "}
+          {awaitingProvider ? "queued at Gemini" : batch.state}
+        </span>
       </div>
+      <span className="operation-count">Safe to close and resume later</span>
     </div>
   );
 }
 
-// Necessary for react router to lazy load.
+function PartialSearchNotice({
+  active,
+  incomplete,
+}: {
+  active: boolean;
+  incomplete: boolean;
+}) {
+  if (!(active && incomplete)) {
+    return null;
+  }
+  return (
+    <div className="partial-banner">
+      <AlertTriangle size={16} /> Results may be incomplete while some media is
+      pending or failed. Retry indexing from the operations area.
+    </div>
+  );
+}
+
+function RemoveSourceDialog({
+  onCancel,
+  onConfirm,
+  pending,
+  source,
+}: {
+  onCancel: () => void;
+  onConfirm: () => void;
+  pending: boolean;
+  source: Source;
+}) {
+  return (
+    <div className="modal-backdrop" role="presentation">
+      <section
+        aria-labelledby="remove-source-title"
+        aria-modal="true"
+        className="settings-card confirm-card"
+        role="alertdialog"
+      >
+        <div className="settings-icon warning-icon">
+          <Trash2 />
+        </div>
+        <p className="eyebrow">Remove source</p>
+        <h2 id="remove-source-title">Remove {source.name} from Recall?</h2>
+        <p>
+          The catalog entries, vectors, and generated thumbnails will be
+          deleted. Original files will not be changed.
+        </p>
+        <div className="confirm-actions">
+          <button
+            className="secondary-button"
+            disabled={pending}
+            onClick={onCancel}
+            type="button"
+          >
+            Keep source
+          </button>
+          <button
+            className="danger-button"
+            disabled={pending}
+            onClick={onConfirm}
+            type="button"
+          >
+            {pending ? (
+              <LoaderCircle className="spin" size={16} />
+            ) : (
+              <Trash2 size={16} />
+            )}
+            Remove source
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function Sidebar({
+  addingSource,
+  configured,
+  mediaCount,
+  onAddSource,
+  onOpenSettings,
+  onRemoveSource,
+  onSelectMissing,
+  onSelectSource,
+  selectedSource,
+  showMissing,
+  sources,
+  sourcesLoading,
+}: {
+  addingSource: boolean;
+  configured: boolean;
+  mediaCount: number;
+  onAddSource: () => void;
+  onOpenSettings: () => void;
+  onRemoveSource: (source: Source) => void;
+  onSelectMissing: () => void;
+  onSelectSource: (sourceId: string | undefined) => void;
+  selectedSource: string | undefined;
+  showMissing: boolean;
+  sources: Source[];
+  sourcesLoading: boolean;
+}) {
+  return (
+    <aside className="sidebar">
+      <div className="brand">
+        <div className="brand-mark">
+          <Sparkles size={17} />
+        </div>
+        <span>Recall</span>
+      </div>
+      <nav aria-label="Library" className="nav-section">
+        <p className="nav-heading">Library</p>
+        <button
+          className={`nav-item ${selectedSource || showMissing ? "" : "active"}`}
+          onClick={() => onSelectSource(undefined)}
+          type="button"
+        >
+          <ImageIcon size={16} /> All media
+          <span>{mediaCount}</span>
+        </button>
+        <button
+          className={`nav-item ${showMissing ? "active" : ""}`}
+          onClick={onSelectMissing}
+          type="button"
+        >
+          <FileQuestion size={16} /> Missing
+        </button>
+      </nav>
+      <nav aria-label="Sources" className="nav-section source-list">
+        <div className="nav-heading-row">
+          <p className="nav-heading">Sources</p>
+          <button
+            aria-label="Add source"
+            className="icon-button"
+            disabled={!configured || addingSource}
+            onClick={onAddSource}
+            type="button"
+          >
+            <FolderPlus size={15} />
+          </button>
+        </div>
+        {sources.map((source) => (
+          <div className="source-row" key={source.id}>
+            <button
+              className={`nav-item ${selectedSource === source.id ? "active" : ""}`}
+              onClick={() => onSelectSource(source.id)}
+              title={source.rootPath}
+              type="button"
+            >
+              <Folder size={16} />
+              <span className="source-name">{source.name}</span>
+              {source.availability === "online" ? null : (
+                <span
+                  className={`source-availability ${source.availability}`}
+                  title={
+                    source.lastMonitorError ?? `Source ${source.availability}`
+                  }
+                />
+              )}
+              <ChevronRight className="nav-chevron" size={14} />
+            </button>
+            {selectedSource === source.id ? (
+              <button
+                aria-label={`Remove ${source.name}`}
+                className="source-remove"
+                onClick={() => onRemoveSource(source)}
+                type="button"
+              >
+                <Trash2 size={13} />
+              </button>
+            ) : null}
+          </div>
+        ))}
+        {!sourcesLoading && sources.length === 0 ? (
+          <p className="nav-empty">No folders added yet.</p>
+        ) : null}
+      </nav>
+      <div className="sidebar-footer">
+        <button className="nav-item" onClick={onOpenSettings} type="button">
+          <Settings size={16} /> Settings
+        </button>
+        <div className={`provider-chip ${configured ? "ready" : ""}`}>
+          <span /> Gemini {configured ? "configured" : "not configured"}
+        </div>
+      </div>
+    </aside>
+  );
+}
+
+function MediaContent({
+  configured,
+  error,
+  items,
+  loading,
+  onAdd,
+  onConfigure,
+  onOpen,
+}: {
+  configured: boolean;
+  error: unknown;
+  items: MediaSummary[];
+  loading: boolean;
+  onAdd: () => void;
+  onConfigure: () => void;
+  onOpen: (item: MediaSummary) => void;
+}) {
+  if (loading) {
+    return (
+      <div className="center-state">
+        <LoaderCircle className="spin" />
+        <h2>Loading your library</h2>
+      </div>
+    );
+  }
+  if (error) {
+    return (
+      <div className="center-state error-state">
+        <AlertTriangle />
+        <h2>Couldn’t load media</h2>
+        <p>{errorMessage(error)}</p>
+      </div>
+    );
+  }
+  if (items.length === 0) {
+    return (
+      <div className="center-state empty-state">
+        <div className="empty-icon">
+          <ImageIcon />
+        </div>
+        <h2>
+          {configured
+            ? "Add your first media folder"
+            : "Connect Gemini to begin"}
+        </h2>
+        <p>
+          Recall references originals in place. It never moves or modifies your
+          media.
+        </p>
+        <button
+          className="primary-button"
+          onClick={configured ? onAdd : onConfigure}
+          type="button"
+        >
+          {configured ? <FolderPlus size={16} /> : <Sparkles size={16} />}
+          {configured ? "Choose folder" : "Configure Gemini"}
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="media-grid">
+      {items.map((item) => (
+        <MediaCard item={item} key={item.id} onOpen={() => onOpen(item)} />
+      ))}
+    </div>
+  );
+}
+
+function MediaCard({
+  item,
+  onOpen,
+}: {
+  item: MediaSummary;
+  onOpen: () => void;
+}) {
+  const thumbnail = thumbnailSource(item.thumbnailUrl);
+  return (
+    <button
+      className="media-card"
+      onClick={onOpen}
+      onDoubleClick={onOpen}
+      type="button"
+    >
+      <div className="media-frame">
+        {thumbnail ? (
+          <img
+            alt=""
+            draggable={false}
+            height={512}
+            src={thumbnail}
+            width={512}
+          />
+        ) : (
+          <div className="media-placeholder">
+            <ImageIcon />
+          </div>
+        )}
+        <MediaKindBadge item={item} />
+        <MediaStatusBadge item={item} />
+      </div>
+      <span className="media-title">{item.filename}</span>
+      <span className="media-subtitle">
+        {item.capturedAt
+          ? new Date(item.capturedAt).toLocaleDateString()
+          : item.relativePath}
+      </span>
+    </button>
+  );
+}
+
+function MediaStatusBadge({ item }: { item: MediaSummary }) {
+  if (item.availability !== "available") {
+    return (
+      <span className={`status-badge ${item.availability}`}>
+        {item.availability}
+      </span>
+    );
+  }
+  if (item.indexStatus === "ready") {
+    return null;
+  }
+  return (
+    <span className={`status-badge ${item.indexStatus}`}>
+      {statusLabel(item.indexStatus)}
+    </span>
+  );
+}
+
+function MediaKindBadge({ item }: { item: MediaSummary }) {
+  if (item.mediaType === "audio") {
+    return (
+      <span className="video-badge">
+        <Music size={12} /> Audio
+      </span>
+    );
+  }
+  if (item.mediaType === "video") {
+    return (
+      <span className="video-badge">
+        <Play fill="currentColor" size={12} /> Video
+      </span>
+    );
+  }
+  if (item.sourceFormat === "gif") {
+    const animated = item.visualKind === "animation";
+    return (
+      <span className="video-badge">
+        {animated ? <Play fill="currentColor" size={12} /> : null}
+        {animated ? "GIF" : "Static GIF"}
+      </span>
+    );
+  }
+  if (item.visualKind === "animation") {
+    return (
+      <span className="video-badge">
+        <Play fill="currentColor" size={12} /> Animated
+      </span>
+    );
+  }
+  return null;
+}
+
+function OperationBanner({ operation }: { operation: Operation }) {
+  const queryClient = useQueryClient();
+  const cancel = useMutation({
+    mutationFn: () => api.cancelOperation(operation.id),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: ["operations"] }),
+  });
+  const percent = operation.totalItems
+    ? Math.round((operation.completedItems / operation.totalItems) * 100)
+    : 0;
+  return (
+    <div className="operation-banner">
+      <LoaderCircle className="spin" size={17} />
+      <div>
+        <strong>Indexing media</strong>
+        <span>{operation.currentPath ?? "Discovering files…"}</span>
+      </div>
+      <div className="progress">
+        <span style={{ width: `${percent}%` }} />
+      </div>
+      <span className="operation-count">
+        {operation.completedItems}/{operation.totalItems} ·{" "}
+        {operation.failedItems} failed
+      </span>
+      <button
+        aria-label="Cancel indexing"
+        onClick={() => cancel.mutate()}
+        type="button"
+      >
+        <CircleStop size={17} />
+      </button>
+    </div>
+  );
+}
+
+function RetryOperationBanner({ operation }: { operation: Operation }) {
+  const queryClient = useQueryClient();
+  const retry = useMutation({
+    mutationFn: () => api.retryOperation(operation.id),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: ["operations"] }),
+  });
+  return (
+    <div className="operation-banner operation-failed">
+      <AlertTriangle size={17} />
+      <div>
+        <strong>Indexing finished with {operation.failedItems} failed</strong>
+        <span>Successful items remain searchable.</span>
+      </div>
+      <div />
+      <span className="operation-count">
+        {operation.completedItems}/{operation.totalItems} processed
+      </span>
+      <button
+        aria-label="Retry failed items"
+        disabled={retry.isPending}
+        onClick={() => retry.mutate()}
+        type="button"
+      >
+        {retry.isPending ? (
+          <LoaderCircle className="spin" size={17} />
+        ) : (
+          "Retry"
+        )}
+      </button>
+    </div>
+  );
+}
+
+function SettingsDialog({
+  configured,
+  dismissible,
+  embeddingDimensionOptions,
+  embeddingDimensions,
+  mediaRuntime,
+  onClose,
+}: {
+  configured: boolean;
+  dismissible: boolean;
+  embeddingDimensionOptions: number[];
+  embeddingDimensions: number;
+  mediaRuntime: MediaRuntimeInfo | undefined;
+  onClose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [apiKey, setApiKey] = useState("");
+  const [activeTab, setActiveTab] = useState<"general" | "usage">("general");
+  const [selectedDimensions, setSelectedDimensions] =
+    useState(embeddingDimensions);
+  useEffect(
+    () => setSelectedDimensions(embeddingDimensions),
+    [embeddingDimensions]
+  );
+  const save = useMutation({
+    mutationFn: () => api.saveGemini(apiKey),
+    onSuccess: () => {
+      setApiKey("");
+      queryClient.invalidateQueries({ queryKey: ["status"] });
+      onClose();
+    },
+  });
+  const remove = useMutation({
+    mutationFn: api.removeGemini,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["status"] }),
+  });
+  const changeDimensions = useMutation({
+    mutationFn: () => api.setEmbeddingDimensions(selectedDimensions),
+    onSuccess: () => queryClient.invalidateQueries(),
+  });
+  const usage = useQuery({
+    queryKey: ["api-usage"],
+    queryFn: api.apiUsage,
+    enabled: configured && activeTab === "usage",
+  });
+  return (
+    <div className="modal-backdrop" role="presentation">
+      <section
+        aria-labelledby="settings-title"
+        aria-modal="true"
+        className="settings-card"
+        role="dialog"
+      >
+        {dismissible ? (
+          <button
+            aria-label="Close settings"
+            className="modal-close"
+            onClick={onClose}
+            type="button"
+          >
+            <X />
+          </button>
+        ) : null}
+        <h2 id="settings-title">
+          {configured ? "Settings" : "Connect Gemini Embedding 2"}
+        </h2>
+        {configured ? (
+          <div
+            aria-label="Settings sections"
+            className="settings-tabs"
+            role="tablist"
+          >
+            <button
+              aria-selected={activeTab === "general"}
+              className={activeTab === "general" ? "active" : ""}
+              onClick={() => setActiveTab("general")}
+              role="tab"
+              type="button"
+            >
+              General
+            </button>
+            <button
+              aria-selected={activeTab === "usage"}
+              className={activeTab === "usage" ? "active" : ""}
+              onClick={() => setActiveTab("usage")}
+              role="tab"
+              type="button"
+            >
+              Usage
+            </button>
+          </div>
+        ) : null}
+        {!configured || activeTab === "general" ? (
+          <GeneralSettingsPanel
+            apiKey={apiKey}
+            changeError={changeDimensions.error}
+            changePending={changeDimensions.isPending}
+            changeResult={changeDimensions.data}
+            configured={configured}
+            embeddingDimensionOptions={embeddingDimensionOptions}
+            embeddingDimensions={embeddingDimensions}
+            mediaRuntime={mediaRuntime}
+            onApiKeyChange={setApiKey}
+            onApplyDimensions={() => changeDimensions.mutate()}
+            onRemove={() => remove.mutate()}
+            onSave={() => save.mutate()}
+            onSelectedDimensionsChange={setSelectedDimensions}
+            saveError={save.error}
+            savePending={save.isPending}
+            selectedDimensions={selectedDimensions}
+          />
+        ) : (
+          <UsagePanel
+            error={usage.error}
+            loading={usage.isLoading}
+            summary={usage.data}
+          />
+        )}
+      </section>
+    </div>
+  );
+}
+
+function GeneralSettingsPanel({
+  apiKey,
+  changeError,
+  changePending,
+  changeResult,
+  configured,
+  embeddingDimensionOptions,
+  embeddingDimensions,
+  mediaRuntime,
+  onApiKeyChange,
+  onApplyDimensions,
+  onRemove,
+  onSave,
+  onSelectedDimensionsChange,
+  saveError,
+  savePending,
+  selectedDimensions,
+}: {
+  apiKey: string;
+  changeError: Error | null;
+  changePending: boolean;
+  changeResult:
+    | Awaited<ReturnType<typeof api.setEmbeddingDimensions>>
+    | undefined;
+  configured: boolean;
+  embeddingDimensionOptions: number[];
+  embeddingDimensions: number;
+  mediaRuntime: MediaRuntimeInfo | undefined;
+  onApiKeyChange: (value: string) => void;
+  onApplyDimensions: () => void;
+  onRemove: () => void;
+  onSave: () => void;
+  onSelectedDimensionsChange: (value: number) => void;
+  saveError: Error | null;
+  savePending: boolean;
+  selectedDimensions: number;
+}) {
+  return (
+    <div className="settings-panel" role="tabpanel">
+      <label htmlFor="embedding-dimensions">Embedding dimensions</label>
+      <select
+        id="embedding-dimensions"
+        onChange={(event) =>
+          onSelectedDimensionsChange(Number(event.target.value))
+        }
+        value={selectedDimensions}
+      >
+        {embeddingDimensionOptions.map((dimensions) => (
+          <option key={dimensions} value={dimensions}>
+            {dimensions.toLocaleString()}
+            {dimensions === 768 ? " · recommended balance" : ""}
+          </option>
+        ))}
+      </select>
+      <p className="settings-hint">
+        Smaller sizes keep compatible Matryoshka prefixes. Increasing the size
+        requires rescanning to generate the additional values.
+      </p>
+      {changeError ? (
+        <p className="form-error">{errorMessage(changeError)}</p>
+      ) : null}
+      {changeResult ? (
+        <p className="settings-success">
+          Using {changeResult.embeddingDimensions.toLocaleString()} dimensions
+          {changeResult.reindexRequired
+            ? "; rescan folders to rebuild embeddings."
+            : ". Existing embeddings remain usable."}
+        </p>
+      ) : null}
+      <button
+        className="secondary-button full-button"
+        disabled={selectedDimensions === embeddingDimensions || changePending}
+        onClick={onApplyDimensions}
+        type="button"
+      >
+        {changePending ? (
+          <LoaderCircle className="spin" size={16} />
+        ) : (
+          <CheckCircle2 size={16} />
+        )}
+        Apply vector size
+      </button>
+      <p className="settings-disclosure">
+        Recall sends selected media content and normalized metadata to Google to
+        create search vectors. Originals remain in their folders.
+      </p>
+      <label htmlFor="api-key">Gemini API key</label>
+      <input
+        id="api-key"
+        onChange={(event) => onApiKeyChange(event.target.value)}
+        placeholder={
+          configured ? "Enter a replacement key" : "Paste your API key"
+        }
+        type="password"
+        value={apiKey}
+      />
+      {saveError ? (
+        <p className="form-error">{errorMessage(saveError)}</p>
+      ) : null}
+      <button
+        className="primary-button full-button"
+        disabled={!apiKey.trim() || savePending}
+        onClick={onSave}
+        type="button"
+      >
+        {savePending ? (
+          <LoaderCircle className="spin" size={16} />
+        ) : (
+          <CheckCircle2 size={16} />
+        )}
+        Save and test connection
+      </button>
+      {configured ? (
+        <button className="danger text-button" onClick={onRemove} type="button">
+          Remove credential
+        </button>
+      ) : null}
+      <small>
+        Embedding model: gemini-embedding-2 ·{" "}
+        {embeddingDimensions.toLocaleString()} dimensions
+        <br />
+        {mediaRuntime?.available
+          ? `FFmpeg ${mediaRuntime.version ?? "detected"} · ${mediaRuntime.license ?? "license unknown"} · ${mediaRuntime.origin}`
+          : "FFmpeg unavailable · video, audio, HEIC, and AVIF support is limited"}
+      </small>
+    </div>
+  );
+}
+
+function UsagePanel({
+  error,
+  loading,
+  summary,
+}: {
+  error: Error | null;
+  loading: boolean;
+  summary: Awaited<ReturnType<typeof api.apiUsage>> | undefined;
+}) {
+  if (loading) {
+    return (
+      <div className="usage-loading" role="tabpanel">
+        <LoaderCircle className="spin" size={20} />
+      </div>
+    );
+  }
+  if (error) {
+    return (
+      <div className="settings-panel" role="tabpanel">
+        <p className="form-error">{errorMessage(error)}</p>
+      </div>
+    );
+  }
+  if (!summary) {
+    return null;
+  }
+  return (
+    <div className="settings-panel usage-panel" role="tabpanel">
+      <div className="usage-total">
+        <span>Estimated spend</span>
+        <strong>{formatApiCost(summary.thisMonth.estimatedCostUsd)}</strong>
+        <span>This month</span>
+      </div>
+      <div className="usage-periods">
+        <UsagePeriod label="Today" totals={summary.today} />
+        <UsagePeriod label="All time" totals={summary.allTime} />
+      </div>
+      <div className="usage-meta">
+        <div>
+          <span>Requests this month</span>
+          <strong>{summary.thisMonth.requestCount.toLocaleString()}</strong>
+        </div>
+        <div>
+          <span>Input tokens this month</span>
+          <strong>{summary.thisMonth.tokenCount.toLocaleString()}</strong>
+        </div>
+      </div>
+      <p className="usage-note">
+        Local estimate from successful Recall requests since{" "}
+        {summary.trackedSince
+          ? new Date(summary.trackedSince).toLocaleDateString()
+          : "tracking began"}
+        . Uses Gemini Embedding 2 paid-tier list prices from July 2026; Google
+        billing is the source of truth.
+      </p>
+    </div>
+  );
+}
+
+function UsagePeriod({
+  label,
+  totals,
+}: {
+  label: string;
+  totals: { estimatedCostUsd: number; requestCount: number };
+}) {
+  return (
+    <div>
+      <span>{label}</span>
+      <strong>{formatApiCost(totals.estimatedCostUsd)}</strong>
+      <small>{totals.requestCount.toLocaleString()} requests</small>
+    </div>
+  );
+}
+
+function formatApiCost(value: number) {
+  const digits = value > 0 && value < 0.01 ? 4 : 2;
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  }).format(value);
+}
+
+function Viewer({
+  initialStartMs,
+  item,
+  onClose,
+  onNext,
+  onPrevious,
+  showNavigation,
+}: {
+  initialStartMs: number | null;
+  item: MediaSummary;
+  onClose: () => void;
+  onNext: () => void;
+  onPrevious: () => void;
+  showNavigation: boolean;
+}) {
+  const thumbnail = thumbnailSource(item.thumbnailUrl);
+  const asset = useQuery({
+    queryKey: ["media-asset", item.id],
+    queryFn: async () => thumbnailSource(await api.mediaAssetPath(item.id)),
+    enabled: item.availability === "available",
+  });
+  const mediaSource =
+    item.mediaType === "image" ? (asset.data ?? thumbnail) : asset.data;
+  return (
+    <div
+      aria-label={item.filename}
+      aria-modal="true"
+      className="viewer"
+      role="dialog"
+    >
+      <button
+        aria-label="Close viewer"
+        className="viewer-close"
+        onClick={onClose}
+        type="button"
+      >
+        <X />
+      </button>
+      <div className="viewer-stage">
+        <ViewerMedia
+          initialStartMs={initialStartMs}
+          item={item}
+          mediaSource={mediaSource}
+        />
+        {showNavigation ? (
+          <>
+            <button
+              aria-label="Previous media"
+              className="viewer-navigation previous"
+              onClick={onPrevious}
+              type="button"
+            >
+              <ChevronLeft />
+            </button>
+            <button
+              aria-label="Next media"
+              className="viewer-navigation next"
+              onClick={onNext}
+              type="button"
+            >
+              <ChevronRight />
+            </button>
+          </>
+        ) : null}
+      </div>
+      <aside className="viewer-inspector">
+        <p className="eyebrow">{item.visualKind}</p>
+        <h2>{item.filename}</h2>
+        <p>{item.relativePath}</p>
+        <dl>
+          <dt>Status</dt>
+          <dd>{statusLabel(item.indexStatus)}</dd>
+          <dt>Availability</dt>
+          <dd>{item.availability}</dd>
+          <dt>Format</dt>
+          <dd>
+            {item.sourceFormat.toUpperCase()} · {item.mimeType}
+          </dd>
+          <dt>Presentation</dt>
+          <dd>
+            {item.visualKind}
+            {item.frameCount
+              ? ` · ${item.frameCount} frame${item.frameCount === 1 ? "" : "s"}`
+              : ""}
+          </dd>
+          <dt>Dimensions</dt>
+          <dd>{mediaDetailsLabel(item)}</dd>
+          <dt>Captured</dt>
+          <dd>
+            {item.capturedAt ? new Date(item.capturedAt).toLocaleString() : "—"}
+          </dd>
+          <dt>Embedding input</dt>
+          <dd>
+            {embeddingTransformLabel(item.embeddingTransform)}
+            {item.embeddingTruncated ? " · truncated" : ""}
+          </dd>
+        </dl>
+        <button
+          className="primary-button full-button"
+          disabled={item.availability !== "available"}
+          onClick={() => api.openOriginal(item.id)}
+          type="button"
+        >
+          Open original
+        </button>
+        <button
+          className="secondary-button full-button"
+          disabled={item.availability !== "available"}
+          onClick={() => api.revealOriginal(item.id)}
+          type="button"
+        >
+          Reveal in Explorer
+        </button>
+      </aside>
+    </div>
+  );
+}
+
+function ViewerMedia({
+  initialStartMs,
+  item,
+  mediaSource,
+}: {
+  initialStartMs: number | null;
+  item: MediaSummary;
+  mediaSource: string | null | undefined;
+}) {
+  if (!mediaSource) {
+    return <ImageIcon size={64} />;
+  }
+  if (item.mediaType === "video") {
+    return (
+      // Source libraries do not provide caption sidecars. Recall preserves the
+      // original media controls and does not fabricate inaccessible captions.
+      // biome-ignore lint/a11y/useMediaCaption: no caption source exists
+      <video
+        controls
+        onLoadedMetadata={(event) => {
+          if (initialStartMs !== null) {
+            event.currentTarget.currentTime = initialStartMs / 1000;
+          }
+        }}
+        src={mediaSource}
+      />
+    );
+  }
+  if (item.mediaType === "audio") {
+    return (
+      <div className="audio-player">
+        <Music size={64} />
+        <strong>{item.title || item.filename}</strong>
+        {item.artist ? <span>{item.artist}</span> : null}
+        {/* biome-ignore lint/a11y/useMediaCaption: audio library files have no caption sidecars */}
+        <audio
+          controls
+          onLoadedMetadata={(event) => {
+            if (initialStartMs !== null) {
+              event.currentTarget.currentTime = initialStartMs / 1000;
+            }
+          }}
+          src={mediaSource}
+        />
+      </div>
+    );
+  }
+  return (
+    <img
+      alt={item.filename}
+      height={item.height ?? 512}
+      src={mediaSource}
+      width={item.width ?? 512}
+    />
+  );
+}
+
+function ErrorBanner({ error }: { error: unknown }) {
+  return (
+    <div className="error-banner">
+      <AlertTriangle size={16} />
+      {errorMessage(error)}
+    </div>
+  );
+}
+
+function loadLibraryMedia(
+  showMissing: boolean,
+  sourceId: string | undefined,
+  mediaType: MediaType | undefined
+) {
+  if (showMissing) {
+    return api.missingMedia(sourceId, mediaType);
+  }
+  return api.media(sourceId, mediaType);
+}
+
+function resolveVisibleItems(
+  showMissing: boolean,
+  query: string,
+  search: SearchResponse | undefined,
+  media: Page<MediaSummary> | undefined
+) {
+  if (query && !showMissing) {
+    return search?.results.map((result) => result.item) ?? [];
+  }
+  return media?.items ?? [];
+}
+
+function resolveContentHeader(
+  showMissing: boolean,
+  query: string,
+  sources: Source[] | undefined,
+  selectedSource: string | undefined,
+  searchCount: number,
+  mediaCount: number
+) {
+  if (showMissing) {
+    return {
+      eyebrow: "Unavailable originals",
+      subtitle: `${mediaCount} missing items`,
+      title: "Missing media",
+    };
+  }
+  if (query) {
+    return {
+      eyebrow: "Search results",
+      subtitle: `${searchCount} semantic matches`,
+      title: `“${query}”`,
+    };
+  }
+  return {
+    eyebrow: "Your library",
+    subtitle: `${mediaCount} referenced items`,
+    title: selectedSourceName(sources, selectedSource),
+  };
+}
+
+function selectedSourceName(
+  sources: { id: string; name: string }[] | undefined,
+  id: string | undefined
+) {
+  return id
+    ? (sources?.find((source) => source.id === id)?.name ?? "Source")
+    : "All media";
+}
+
+function statusLabel(status: MediaSummary["indexStatus"]) {
+  return status.replace("_", " ");
+}
+
+function mediaDetailsLabel(item: MediaSummary) {
+  if (item.mediaType === "audio") {
+    return item.artist || item.album || "Audio";
+  }
+
+  if (item.width && item.height) {
+    return `${item.width} × ${item.height}`;
+  }
+
+  return "—";
+}
+
+function filterLabel(filter: LibraryFilter) {
+  if (filter === "image") {
+    return "Photos";
+  }
+  if (filter === "video") {
+    return "Videos";
+  }
+  if (filter === "audio") {
+    return "Audio";
+  }
+  return "All";
+}
+
+function embeddingTransformLabel(
+  transform: MediaSummary["embeddingTransform"]
+) {
+  switch (transform) {
+    case "original":
+      return "Original file";
+    case "still_image_transcode":
+      return "JPEG derivative";
+    case "animation_transcode":
+      return "MP4 animation derivative";
+    case "video_transcode":
+      return "MP4 video derivative";
+    case "video_clip":
+      return "MP4 video clip";
+    case "audio_transcode":
+      return "MP3 audio derivative";
+    case "audio_clip":
+      return "MP3 audio segment";
+    default:
+      return "Not prepared";
+  }
+}
+
+function adjacentItem(
+  items: MediaSummary[],
+  currentId: string,
+  direction: -1 | 1
+) {
+  const index = items.findIndex((item) => item.id === currentId);
+  if (index < 0 || items.length === 0) {
+    return null;
+  }
+  return items[(index + direction + items.length) % items.length] ?? null;
+}
+
 export const Component = HomePage;

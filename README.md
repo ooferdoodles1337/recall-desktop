@@ -1,73 +1,159 @@
-# Recall (desktop)
+# Recall Desktop
 
-Local-first **semantic search over your personal media**, as a native cross-platform
-desktop app. Point it at a folder of photos/videos and find them by describing
-what's in them.
+Recall is a local-first Tauri desktop application for semantic search over personal images, videos, and audio. Originals stay in the folders the user selects; the application stores only catalog data, previews, temporary embedding derivatives, and search vectors in its application-data directory.
 
-Native Tauri sibling of the [`recall`](../recall) web prototype — this version
-reimplements the backend in Rust (no Python server). Built with Tauri v2,
-React 19, Vite, Tailwind v4, and shadcn/ui.
+## Current prototype
 
-## Status
+The implementation uses:
 
-Early scaffold. The Rust backend lays out the full pipeline (scan → embed →
-store → search) with a working SQLite catalog and brute-force cosine search.
-Vision annotation (embedding media *content* rather than filenames) is the next
-step — see the `TODO` in `src-tauri/src/index/mod.rs`.
+- Tauri 2 with a Rust core and React/TypeScript UI.
+- One embedded SQLite database for sources, media, operations, embedding metadata, and vector search.
+- `sqlite-vector` 1.0 with separate, configurable content and metadata vectors stored as ordinary SQLite BLOBs.
+- Persisted TurboQuant 4-bit acceleration with 4x candidate oversampling and exact cosine reranking.
+- `gemini-embedding-2` for visual content, standalone and video-extracted audio, metadata documents, and one query embedding per search.
+- File-linked embedding units: long video uses overlapping 120-second visual segments, audio uses overlapping 180-second segments, and every segment retains its original timestamp.
+- Weighted reciprocal-rank fusion (70% content, 30% metadata).
+- `nom-exif` for selected EXIF and MP4/MOV track metadata.
+- Native OS credential storage (Windows Credential Manager or macOS Keychain) for the Gemini API key.
+- A direct FFmpeg adapter for thumbnails, previews, visual video segments, audio segments, and video-audio extraction.
 
-## Architecture
+There is no Python runtime, local HTTP server, PostgreSQL service, or ChromaDB.
 
-```
-src-tauri/src/
-  main.rs        # binary entry — calls the lib
-  lib.rs         # Tauri builder, state, command registration
-  state.rs       # AppState (SQLite catalog behind a Mutex)
-  error.rs       # AppError (serializable across the IPC boundary)
-  media/         # filesystem scan + image/video classification
-  catalog/       # SQLite store: media rows + embedding BLOBs
-  embed/         # Embedder trait + Gemini provider (swap for local model later)
-  search/        # brute-force cosine top-k (swap for ANN when it grows)
-  index/         # the scan→embed→store pipeline
-  commands.rs    # Tauri IPC: index_directory, search, catalog_stats
-```
+## Data and privacy
 
-Frontend follows [bulletproof-react](https://github.com/alan2207/bulletproof-react)
-structure under `src/` (unchanged from the template for now).
+Recall never moves, renames, or modifies original media. It sends selected visual/audio content and normalized metadata fields to Google to generate embeddings. Video audio is embedded separately because Gemini's video embedding input ignores audio tracks. It does not send raw metadata dumps or application-local paths. Large media uses the Gemini Files API and is deleted after embedding (Google also automatically expires uploaded files).
 
-## Cross-platform
+The API key is sent to Rust once, stored directly in Windows Credential Manager or macOS Keychain, and never returned to frontend JavaScript or written to SQLite, local storage, settings JSON, logs, or command-line arguments. Developers and CI can supply `RECALL_GEMINI_API_KEY`; when present at application startup it overrides the stored credential for that process without being persisted by Recall.
 
-One codebase ships to **Windows** (WebView2) and **macOS** (WKWebView) — no
-per-OS code. The backend uses `rusqlite` (`bundled`) and `reqwest` (`rustls`),
-so there are **no system libraries to install** on either OS.
+## Supported formats
 
-- **Dev:** run/test natively on the OS you're on. (Avoid WSL — webkit under
-  WSLg is painful and isn't your target anyway.)
-- **Release:** push a `vX.Y.Z` tag → `.github/workflows/release.yml` builds the
-  Windows installer + macOS bundles (Intel & Apple Silicon) and attaches them
-  to a draft GitHub Release. macOS signing/notarization secrets are stubbed in
-  that workflow, commented out until you're ready.
+- Images: JPEG/JPG/JFIF, PNG/APNG, WebP, GIF, HEIC/HEIF/HIF, AVIF, BMP/DIB, TIFF, and ICO.
+- Videos: MP4, M4V, MOV, AVI, MKV, WebM, WMV, FLV, 3GP/3G2, MPEG/MPG, MTS, and M2TS.
+- Audio: MP3, WAV, FLAC, M4A, AAC, OGG/Vorbis, Opus, AIFF, ALAC, WMA, and AMR.
 
-## Prerequisites (per dev machine)
+Static and animated image variants remain source images in the catalog. GIF, APNG, and WebP frame streams are inspected rather than classified by extension alone: a one-frame GIF is a `still`, a multi-frame GIF is an `animation`, and neither becomes a source `video`. Animated images are transcoded to a temporary MP4 only for multimodal embedding. HEIC/HEIF, AVIF, and other non-WebView still formats receive a persistent JPEG preview while the original remains untouched. Long videos are split into complete overlapping visual segments, videos with audio receive independent audio segments, and non-native audio is normalized to temporary AAC/M4A segments. Generated video uses FFmpeg's native MPEG-4 encoder, so the release runtime does not require GPL-only `libx264`.
 
-- **Windows:** [Rust](https://rustup.rs) + MSVC C++ build tools ("Desktop
-  development with C++"). WebView2 ships with Win 10/11.
-- **macOS:** [Rust](https://rustup.rs) + Xcode Command Line Tools (`xcode-select --install`).
-- Both: Node 20+.
+FFmpeg and FFprobe are required for HEIC/HEIF, AVIF, animated-image embedding, video thumbnails, and non-native video transcoding. During development, Recall automatically discovers and executes `ffmpeg` from `PATH`; keep the matching FFprobe in the same directory. `RECALL_FFMPEG_PATH` remains available as an explicit override. A distributable build places both target-specific executables beside the app or in its bundled `binaries` resource directory. Formats decoded directly by Rust (including JPEG, PNG, WebP, GIF, BMP, TIFF, and ICO) can still be cataloged without FFmpeg when no animation transcode is needed.
+
+## Catalog format model
+
+The SQLite row describes three separate things so derivative processing never changes what the original asset is:
+
+- `media_type`: the broad source family (`image`, `video`, or `audio`).
+- `source_format` and `mime_type`: the original container/encoding and original MIME type.
+- `visual_kind`: how the original presents (`unknown`, `still`, `animation`, `video`, or `audio`), plus an optional `frame_count`.
+- `preview_path`: an optional WebView-compatible derivative; `thumbnail_path` remains a separate small grid image.
+- `embedding_mime_type`, `embedding_transform`, `embedding_duration_seconds`, and `embedding_truncated`: exactly what was sent for content embedding without persisting a temporary embedding path.
+
+SQLite constraints and migration triggers reject impossible combinations such as an original `image` row whose `visual_kind` is `video`.
+
+## Prerequisites
+
+- Node.js 20 or newer
+- Rust stable
+- Windows: Microsoft C++ Build Tools with “Desktop development with C++”, a Windows SDK, and WebView2
+- macOS: Xcode Command Line Tools
+- FFmpeg and FFprobe for video/audio indexing
+
+The Rust compiler alone is not enough on Windows: Tauri and native Rust dependencies require MSVC’s `link.exe` and Windows SDK import libraries.
 
 ## Develop
 
-```bash
-npm install
-npm run tauri dev      # launch the app with hot reload
-npm run tauri build    # produce an installer for the current OS
+```powershell
+npm ci
+npm run tauri dev
 ```
 
-## Package manager
+On first launch, choose the Gemini Embedding 2 vector size (768, 1,536, or 3,072), enter a Gemini API key in Settings, test the connection, then select a media folder. Recall scans recursively without following directory symlinks, extracts metadata and thumbnails, stores each returned vector immediately, and emits progressive UI updates.
 
-This repo is set up for **npm**. To switch to pnpm/yarn/bun, update
-`beforeDevCommand`/`beforeBuildCommand` in `src-tauri/tauri.conf.json`, the
-`.husky/pre-commit` hook, and the `lint-staged` entry in `package.json`.
+For development, the key can be supplied without using the Settings UI:
 
----
+```powershell
+$env:RECALL_GEMINI_API_KEY = Read-Host "Gemini API key" -MaskInput
+npm run tauri dev
+Remove-Item Env:RECALL_GEMINI_API_KEY
+```
 
-Scaffolded from [`create-tauri-react`](https://github.com/MrLightful/create-tauri-react).
+## Verify
+
+```powershell
+npm run typecheck
+npm run test:run
+npm run build
+cd src-tauri
+cargo fmt --all -- --check
+cargo test
+```
+
+## Diagnostics
+
+Recall writes structured timing diagnostics to the terminal and to a persistent log:
+
+```text
+%LOCALAPPDATA%\com.recall.desktop\logs\recall.log
+```
+
+The log rotates at 10 MB and retains one `recall.previous.log`. The default level is `debug` for Recall code; override it with `RUST_LOG` when launching the app. For example, `RUST_LOG=recall_desktop=trace` enables the most detailed local diagnostics.
+
+On Windows, follow the live log with:
+
+```powershell
+Get-Content "$env:LOCALAPPDATA\com.recall.desktop\logs\recall.log" -Wait
+```
+
+Timing events include startup and OS credential-store access, discovery, media preparation and FFmpeg, provider queueing and every Gemini HTTP attempt/backoff, embedding persistence, vector-index rebuilds, query embedding, vector retrieval, and result fusion. Events correlate work using generated request, upload, operation, media, and embedding-unit IDs. Logs omit API keys, query text, media contents, absolute personal-media paths, and provider response bodies; only safe properties such as lengths, MIME types, status codes, counts, and elapsed milliseconds are recorded.
+
+The ignored 10,000-item benchmark inserts 20,000 768-dimensional vectors, builds persisted TurboQuant representations, and searches both indexes:
+
+```powershell
+cargo test --release benchmark_10k_dual_768_sqlite_vector_search -- --ignored --nocapture
+```
+
+[Gemini Embedding 2 uses Matryoshka Representation Learning](https://ai.google.dev/gemini-api/docs/embeddings#controlling-embedding-size), so Recall persists a choice of Google's recommended 768, 1,536, or 3,072 dimensions and sends it as `output_dimensionality`. The 768 default reduces vector storage and distance work by 4x versus 3,072. Reducing the setting preserves the compatible vector prefixes; increasing it clears only derived embeddings and marks media pending for a rescan because the missing suffix cannot be reconstructed. SQLite vector tables are rebuilt at the chosen dimension, while quantized data remains in the main database. Recall preloads it at startup, retrieves 4x the requested candidates, reranks those candidates using exact cosine distance over the authoritative Float32 BLOBs, and falls back to an exact scan whenever vector changes have not yet been re-quantized.
+
+Ordinary tests use local fixtures and mocks and never call Gemini.
+
+### Embedding throughput strategy and benchmarks
+
+Indexing uses two independent bounds: four asset-preparation pipelines and two active Gemini HTTP requests. Concurrent metadata is coalesced into synchronous `batchEmbedContents` requests of up to 16 items; small JPEG/PNG inputs are coalesced into separate per-file embed requests without concatenating media. Queries bypass these queues. Scans of at least 1,000 assets embed the first 32 items interactively, then submit durable metadata jobs in groups of 512. Groups of 256 or more use Files API JSONL; smaller tails use inline async requests. Batch jobs and request hashes live in SQLite, are reconciled every 30 seconds, survive restart, reject stale results, and preserve per-item failures.
+
+Run the repeatable local benchmark suite from the repository root:
+
+```powershell
+.\scripts\benchmark-embeddings.ps1
+```
+
+Reports and generated audio/video fixtures are written beneath the Git-ignored `.scratch` directory. The suite compares sequential versus four-worker preparation across the checked-in JPEG/GIF gallery and, when FFmpeg is available, generated WAV and MP4 fixtures. It also compares 64 sequential metadata calls with the 16-item synchronous micro-batcher. These are synthetic/local measurements, not provider latency claims. The ignored live Gemini test remains the provider contract check; use a separately budgeted gallery run to measure real request latency, quota behavior, cost, and retrieval quality at 768, 1,536, and 3,072 dimensions.
+
+Pass `-FfmpegPath C:\path\to\ffmpeg.exe` for full modality preparation coverage. With `RECALL_GEMINI_API_KEY` set explicitly, pass `-LiveProvider` to run the single-request contract, a two-item async Batch API round trip, and a three-image cross-modal Recall@1 smoke benchmark. Live mode consumes API quota and may wait up to ten minutes for the Batch API job.
+
+The live provider test is deliberately ignored. To run it without placing the key in shell history, enter it through a masked prompt in PowerShell 7:
+
+```powershell
+$env:RECALL_GEMINI_API_KEY = Read-Host "Gemini API key" -MaskInput
+cd src-tauri
+cargo test live_gemini_embedding_2_returns_configured_dimensions -- --ignored
+# Optional: enqueues two real async requests and may poll for up to ten minutes.
+cargo test live_gemini_async_embedding_batch_round_trip -- --ignored --nocapture
+Remove-Item Env:RECALL_GEMINI_API_KEY
+```
+
+## Package
+
+After supplying matching Windows FFmpeg and FFprobe executables, use the packaging script so the NSIS installer always contains the media runtime. Release builds must be LGPL builds configured without `--enable-gpl` and `--enable-nonfree`, with the native `mpeg4` and `aac` encoders enabled:
+
+```powershell
+.\scripts\package-windows.ps1 `
+  -FfmpegPath C:\tools\ffmpeg\bin\ffmpeg.exe `
+  -FfprobePath C:\tools\ffmpeg\bin\ffprobe.exe `
+  -SourceArchivePath C:\tools\ffmpeg\ffmpeg-complete-source.zip `
+  -SourceUrl https://downloads.example.com/recall/ffmpeg-complete-source.zip
+```
+
+The source ZIP must contain the complete corresponding source for FFmpeg and every compiled dependency, plus patches and reproducible build instructions. Keep the same archive at `SourceUrl` for as long as that application release is distributed. The script verifies matching executable versions, rejects GPL/nonfree configurations, checks the required encoders, records SHA-256 hashes and build flags in `FFMPEG-PROVENANCE.json`, and bundles the license, build README, provenance, and source ZIP under `licenses`. Staged files are removed after the build.
+
+The common Gyan `full_build` installed by WinGet is GPL-enabled and is suitable for local development, but the release script intentionally rejects it. CI verifies the frontend and Rust test suite on Windows. Release artifacts still require signing when a certificate is available and a clean-machine smoke test covering installation, bundled-runtime detection, image/video/audio indexing, HEIC/AVIF decoding, real opt-in Gemini search, opening/revealing originals, and restart persistence.
+
+## Architecture
+
+Rust services under `src-tauri/src` own filesystem access, metadata parsing, indexing, credentials, SQLite, vector search, and Tauri commands. Frontend JavaScript receives typed summaries and scoped asset paths only; it cannot request arbitrary filesystem paths.

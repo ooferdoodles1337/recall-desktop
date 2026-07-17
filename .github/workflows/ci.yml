@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Validate Windows packaging policy
+        shell: pwsh
+        run: |
+          [void][scriptblock]::Create((Get-Content scripts/package-windows.ps1 -Raw))
+          $config = Get-Content src-tauri/tauri.package-windows.conf.json -Raw | ConvertFrom-Json
+          $required = @(
+            "binaries/ffmpeg.exe",
+            "binaries/ffprobe.exe",
+            "licenses/FFMPEG-LICENSE.txt",
+            "licenses/FFMPEG-README.txt",
+            "licenses/FFMPEG-SOURCE.zip",
+            "licenses/FFMPEG-PROVENANCE.json"
+          )
+          $destinations = @($config.bundle.resources.PSObject.Properties.Value)
+          $missing = @($required | Where-Object { $_ -notin $destinations })
+          if ($missing.Count -gt 0) {
+            throw "Missing package resources: $($missing -join ', ')"
+          }
+
+      - name: Check frontend types
+        run: npm run typecheck
+
+      - name: Test frontend
+        run: npm run test:run
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+      - name: Test Rust core
+        run: cargo test --manifest-path src-tauri/Cargo.toml

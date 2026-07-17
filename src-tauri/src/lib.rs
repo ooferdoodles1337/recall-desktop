@@ -1,23 +1,18 @@
-//! Recall — local-first semantic search over personal media.
-//!
-//! Architecture (all native Rust, no Python backend):
-//!   media   — filesystem scanning + classification
-//!   catalog — SQLite store for media rows and their embedding vectors
-//!   embed   — embedding providers (Gemini today; trait-based for swapping)
-//!   search  — vector similarity (brute-force cosine for now)
-//!   index   — the scan -> embed -> store pipeline
-//!   commands/state — the Tauri bridge exposed to the React frontend
-
 mod catalog;
 mod commands;
+mod config;
+mod database;
+mod diagnostics;
+mod domain;
 mod embed;
 mod error;
 mod index;
 mod media;
+mod monitor;
 mod search;
 mod state;
 
-pub use error::{AppError, Result};
+pub use error::{RecallError, Result};
 
 use state::AppState;
 use tauri::Manager;
@@ -25,18 +20,59 @@ use tauri::Manager;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            let data_directory = app.path().app_local_data_dir()?;
+            std::fs::create_dir_all(&data_directory)?;
+            let log_path = diagnostics::init(&data_directory)?;
+            tracing::info!(
+                log_path = %log_path.display(),
+                version = env!("CARGO_PKG_VERSION"),
+                debug_build = cfg!(debug_assertions),
+                "Recall diagnostics initialized"
+            );
             let state = AppState::new(app.handle())?;
+            for source in state.catalog.list_sources()? {
+                app.asset_protocol_scope()
+                    .allow_directory(source.root_path, true)?;
+            }
             app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::index_directory,
-            commands::search,
-            commands::catalog_stats,
+            commands::get_app_status,
+            commands::set_embedding_dimensions,
+            commands::save_gemini_settings,
+            commands::test_gemini_connection,
+            commands::remove_gemini_settings,
+            commands::choose_source_folder,
+            commands::add_source,
+            commands::list_sources,
+            commands::remove_source,
+            commands::scan_source,
+            commands::cancel_operation,
+            commands::get_operation,
+            commands::list_recent_operations,
+            commands::retry_failed_items,
+            commands::list_media,
+            commands::list_missing_media,
+            commands::get_media,
+            commands::get_media_asset_path,
+            commands::search_media,
+            commands::list_assets,
+            commands::get_asset,
+            commands::get_asset_indexing,
+            commands::list_embedding_batches,
+            commands::get_api_usage,
+            commands::get_asset_display_path,
+            commands::open_asset,
+            commands::reveal_asset,
+            commands::reindex_asset,
+            commands::search_assets,
+            commands::open_original,
+            commands::reveal_original,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .expect("error while running Recall");
 }

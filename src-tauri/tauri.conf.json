@@ -10,6 +10,11 @@
     "targets": "all",
     "category": "Productivity",
     "shortDescription": "Semantic search over your personal media",
+    "resources": {
+      "vendor/sqlite-vector/vector.dll": "binaries/vector.dll",
+      "vendor/sqlite-vector/LICENSE.md": "licenses/SQLITE-VECTOR-LICENSE.md",
+      "vendor/sqlite-vector/README.md": "licenses/SQLITE-VECTOR-README.md"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -24,20 +29,22 @@
   "productName": "Recall",
   "version": "0.1.0",
   "identifier": "com.recall.desktop",
-  "plugins": {
-    "process": {
-      "active": true
-    }
-  },
+  "plugins": {},
   "app": {
     "security": {
-      "csp": null
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data:; media-src 'self' asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost",
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["$APPLOCALDATA/thumbnails/**/*"]
+      }
     },
     "windows": [
       {
         "title": "Recall",
-        "width": 1000,
-        "height": 600,
+        "width": 1280,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 600,
         "dragDropEnabled": false
       }
     ]

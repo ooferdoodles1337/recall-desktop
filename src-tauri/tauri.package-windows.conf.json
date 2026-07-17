@@ -1,0 +1,13 @@
+{
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "target/package-resources/ffmpeg.exe": "binaries/ffmpeg.exe",
+      "target/package-resources/ffprobe.exe": "binaries/ffprobe.exe",
+      "target/package-resources/FFMPEG-LICENSE.txt": "licenses/FFMPEG-LICENSE.txt",
+      "target/package-resources/FFMPEG-README.txt": "licenses/FFMPEG-README.txt",
+      "target/package-resources/FFMPEG-SOURCE.zip": "licenses/FFMPEG-SOURCE.zip",
+      "target/package-resources/FFMPEG-PROVENANCE.json": "licenses/FFMPEG-PROVENANCE.json"
+    }
+  }
+}
