@@ -388,6 +388,7 @@ mod tests {
             file_size: 10,
             modified_at: now,
             content_hash: format!("hash-{name}"),
+            fingerprint_unchanged: false,
         };
         let first = catalog
             .upsert_discovered(source.id, &candidate("content-first.jpg"))

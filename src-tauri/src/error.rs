@@ -8,6 +8,8 @@ pub enum RecallError {
     Database(#[from] rusqlite::Error),
     #[error("Filesystem error: {0}")]
     Filesystem(#[from] std::io::Error),
+    #[error("Clipboard error: {0}")]
+    Clipboard(String),
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
     #[error("Unsupported media: {0}")]
@@ -37,6 +39,7 @@ impl RecallError {
         match self {
             Self::Database(_) => ("database_error", "Catalog unavailable", true),
             Self::Filesystem(_) => ("filesystem_error", "File access failed", true),
+            Self::Clipboard(_) => ("clipboard_error", "Clipboard unavailable", true),
             Self::Network(_) => ("network_error", "Network request failed", true),
             Self::UnsupportedMedia(_) => ("unsupported_media", "Unsupported media", false),
             Self::Metadata(_) => ("metadata_error", "Metadata could not be read", true),
@@ -58,6 +61,7 @@ impl RecallError {
                 "Recall could not access this file or folder. Check its permissions and retry."
                     .into()
             }
+            Self::Clipboard(_) => "The clipboard is busy or unavailable. Retry the copy.".into(),
             Self::Network(_) => {
                 "Gemini could not be reached. Check the connection and retry.".into()
             }

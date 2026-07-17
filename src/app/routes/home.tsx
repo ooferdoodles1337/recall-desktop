@@ -20,7 +20,16 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { type FormEvent, useEffect, useMemo, useState } from "react";
+import {
+  type FormEvent,
+  type RefObject,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { KeyboardShortcutsDialog } from "@/features/keyboard-shortcuts/keyboard-shortcuts-dialog";
+import { useKeyboardRouter } from "@/features/keyboard-shortcuts/use-keyboard-router";
 import {
   type AppStatus,
   api,
@@ -39,6 +48,40 @@ import {
 
 type LibraryFilter = "all" | MediaType;
 
+function lastItem<T>(items: T[]) {
+  let last: T | undefined;
+  for (const item of items) {
+    last = item;
+  }
+  return last;
+}
+
+function resolveKeyboardScope({
+  confirmation,
+  mandatorySetup,
+  settings,
+  viewer,
+}: {
+  confirmation: boolean;
+  mandatorySetup: boolean;
+  settings: boolean;
+  viewer: boolean;
+}) {
+  if (confirmation) {
+    return "confirmation" as const;
+  }
+  if (mandatorySetup) {
+    return "mandatory-setup" as const;
+  }
+  if (settings) {
+    return "settings" as const;
+  }
+  if (viewer) {
+    return "viewer" as const;
+  }
+  return "workspace" as const;
+}
+
 export function HomePage() {
   const queryClient = useQueryClient();
   const [selectedSource, setSelectedSource] = useState<string | undefined>();
@@ -46,10 +89,28 @@ export function HomePage() {
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
   const [queryText, setQueryText] = useState("");
   const [activeQuery, setActiveQuery] = useState("");
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [selectedItem, setSelectedItem] = useState<MediaSummary | null>(null);
   const [selectedStartMs, setSelectedStartMs] = useState<number | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
   const [sourceToRemove, setSourceToRemove] = useState<Source | null>(null);
+  const [pendingResultFocus, setPendingResultFocus] = useState<
+    "first" | "last" | null
+  >(null);
+  const [commandStatus, setCommandStatus] = useState("");
+  const [cadenceEnabled, setCadenceEnabled] = useState(
+    () => localStorage.getItem("recall.cadence-enabled") !== "false"
+  );
+  const [cadenceWindowMs, setCadenceWindowMs] = useState(() => {
+    const stored = Number(localStorage.getItem("recall.cadence-window-ms"));
+    return Number.isFinite(stored) && stored >= 50 && stored <= 1000
+      ? stored
+      : 150;
+  });
+  const searchRef = useRef<HTMLInputElement>(null);
+  const gridRef = useRef<HTMLUListElement>(null);
+  const viewerOpenerId = useRef<string | null>(null);
 
   const status = useQuery({ queryKey: ["status"], queryFn: api.status });
   const embeddingSettings = resolvedEmbeddingSettings(status.data);
@@ -76,10 +137,24 @@ export function HomePage() {
 
   useEffect(() => {
     let disposed = false;
+    const invalidationTimers = new Map<string, number>();
+    const scheduleInvalidation = (key: string) => {
+      const existing = invalidationTimers.get(key);
+      if (existing !== undefined) {
+        window.clearTimeout(existing);
+      }
+      invalidationTimers.set(
+        key,
+        window.setTimeout(() => {
+          invalidationTimers.delete(key);
+          queryClient.invalidateQueries({ queryKey: [key] });
+        }, 120)
+      );
+    };
     const subscriptions = Promise.all([
       listen<Operation>("operation://progress", () => {
-        queryClient.invalidateQueries({ queryKey: ["operations"] });
-        queryClient.invalidateQueries({ queryKey: ["media"] });
+        scheduleInvalidation("operations");
+        scheduleInvalidation("media");
       }),
       listen<Operation>("operation://completed", () => {
         queryClient.invalidateQueries();
@@ -88,24 +163,27 @@ export function HomePage() {
         queryClient.invalidateQueries();
       }),
       listen<string>("catalog://item-ready", () => {
-        queryClient.invalidateQueries({ queryKey: ["media"] });
+        scheduleInvalidation("media");
       }),
       listen<string>("catalog://asset-updated", () => {
-        queryClient.invalidateQueries({ queryKey: ["media"] });
-        queryClient.invalidateQueries({ queryKey: ["search"] });
+        scheduleInvalidation("media");
+        scheduleInvalidation("search");
       }),
       listen<string>("catalog://source-reconciled", () => {
-        queryClient.invalidateQueries({ queryKey: ["sources"] });
-        queryClient.invalidateQueries({ queryKey: ["media"] });
+        scheduleInvalidation("sources");
+        scheduleInvalidation("media");
       }),
       listen<number>("embedding-batches://updated", () => {
-        queryClient.invalidateQueries({ queryKey: ["embedding-batches"] });
-        queryClient.invalidateQueries({ queryKey: ["media"] });
-        queryClient.invalidateQueries({ queryKey: ["search"] });
+        scheduleInvalidation("embedding-batches");
+        scheduleInvalidation("media");
+        scheduleInvalidation("search");
       }),
     ]);
     return () => {
       disposed = true;
+      for (const timer of invalidationTimers.values()) {
+        window.clearTimeout(timer);
+      }
       subscriptions.then((unlisteners) => {
         if (disposed) {
           for (const unlisten of unlisteners) {
@@ -178,10 +256,159 @@ export function HomePage() {
       !["completed", "failed", "canceled", "expired"].includes(batch.state)
   );
 
-  function submitSearch(event: FormEvent) {
-    event.preventDefault();
-    setActiveQuery(queryText.trim());
+  function submitSearch(event?: FormEvent, focusAfter?: "first" | "last") {
+    event?.preventDefault();
+    const nextQuery = queryText.trim();
+    if (!nextQuery) {
+      setActiveQuery("");
+      setSelectedItemId(null);
+      setPendingResultFocus(null);
+      return;
+    }
+    if (nextQuery !== activeQuery) {
+      setSelectedItemId(null);
+    }
+    setPendingResultFocus(focusAfter ?? null);
+    setActiveQuery(nextQuery);
   }
+
+  useEffect(() => {
+    if (items.length === 0) {
+      setSelectedItemId(null);
+      return;
+    }
+    setSelectedItemId((current) =>
+      current && items.some((item) => item.id === current)
+        ? current
+        : items[0].id
+    );
+  }, [items]);
+
+  useEffect(() => {
+    if (!(pendingResultFocus && !searchResults.isFetching && items.length)) {
+      return;
+    }
+    const target = pendingResultFocus === "first" ? items[0] : lastItem(items);
+    if (target) {
+      setSelectedItemId(target.id);
+      requestAnimationFrame(() => {
+        gridRef.current
+          ?.querySelector<HTMLElement>(
+            `[data-media-id="${CSS.escape(target.id)}"]`
+          )
+          ?.focus();
+      });
+    }
+    setPendingResultFocus(null);
+  }, [items, pendingResultFocus, searchResults.isFetching]);
+
+  async function runItemCommand<Result>(
+    command: (id: string) => Promise<Result>,
+    id: string,
+    success: (result: Result) => string
+  ) {
+    const item = items.find((candidate) => candidate.id === id);
+    if (!item || item.availability !== "available") {
+      setCommandStatus("Original file is unavailable");
+      return;
+    }
+    try {
+      setCommandStatus(success(await command(id)));
+    } catch (error) {
+      setCommandStatus(errorMessage(error));
+    }
+  }
+
+  const keyboardScope = resolveKeyboardScope({
+    confirmation: Boolean(sourceToRemove),
+    mandatorySetup: credentialStatus === "missing",
+    settings: showShortcuts || showSettings,
+    viewer: Boolean(selectedItem),
+  });
+
+  useKeyboardRouter({
+    addFolder: () => addSource.mutate(),
+    cadenceEnabled,
+    cadenceWindowMs,
+    clearSearch: () => {
+      setQueryText("");
+      setActiveQuery("");
+      setSelectedItemId(null);
+      setPendingResultFocus(null);
+    },
+    copyFile: (id) => {
+      runItemCommand(
+        api.copyOriginalFile,
+        id,
+        (filename) => `Copied ${String(filename)}`
+      ).catch(() => undefined);
+    },
+    copyPath: (id) => {
+      runItemCommand(api.copyOriginalPath, id, () => "Copied path").catch(
+        () => undefined
+      );
+    },
+    draftQuery: queryText,
+    enabled: true,
+    gridRef,
+    items,
+    navigateViewer: (direction) => {
+      if (!selectedItem) {
+        return;
+      }
+      const next = adjacentItem(items, selectedItem.id, direction);
+      if (next) {
+        setSelectedItem(next);
+        setSelectedItemId(next.id);
+        setSelectedStartMs(null);
+      }
+    },
+    onCloseScope: () => {
+      if (sourceToRemove) {
+        setSourceToRemove(null);
+      } else if (showShortcuts) {
+        setShowShortcuts(false);
+      } else if (showSettings) {
+        setShowSettings(false);
+      } else if (selectedItem) {
+        setSelectedItem(null);
+        requestAnimationFrame(() => {
+          const id = viewerOpenerId.current;
+          if (id) {
+            gridRef.current
+              ?.querySelector<HTMLElement>(
+                `[data-media-id="${CSS.escape(id)}"]`
+              )
+              ?.focus();
+          }
+        });
+      }
+    },
+    openOriginal: (id) => {
+      runItemCommand(api.openOriginal, id, () => "Opened original").catch(
+        () => undefined
+      );
+    },
+    openPreview: (item) => {
+      viewerOpenerId.current = item.id;
+      setSelectedItem(item);
+    },
+    openSettings: () => setShowSettings(true),
+    openShortcuts: () => setShowShortcuts(true),
+    revealOriginal: (id) => {
+      runItemCommand(api.revealOriginal, id, () => "Revealed original").catch(
+        () => undefined
+      );
+    },
+    scope: keyboardScope,
+    searchRef,
+    selectItem: setSelectedItemId,
+    selectedItemId,
+    setDraftQuery: setQueryText,
+    setFilter: setLibraryFilter,
+    submittedQuery: activeQuery,
+    submitSearch: (focusAfter) => submitSearch(undefined, focusAfter),
+  });
 
   return (
     <main className="recall-shell">
@@ -219,6 +446,7 @@ export function HomePage() {
               aria-label="Search your media"
               onChange={(event) => setQueryText(event.target.value)}
               placeholder="Describe a scene, sound, artist, date, or folder…"
+              ref={searchRef}
               value={queryText}
             />
             {activeQuery ? (
@@ -266,9 +494,9 @@ export function HomePage() {
           <div>
             <p className="eyebrow">{contentHeader.eyebrow}</p>
             <h1>{contentHeader.title}</h1>
-            <p>{contentHeader.subtitle}</p>
           </div>
           <div className="header-actions">
+            <span className="result-count">{contentHeader.subtitle}</span>
             {selectedSource ? (
               <button
                 className="rescan-button"
@@ -301,11 +529,14 @@ export function HomePage() {
         <MediaContent
           configured={isConfigured}
           error={activeQuery ? searchResults.error : media.error}
+          gridRef={gridRef}
           items={items}
           loading={activeQuery ? searchResults.isLoading : media.isLoading}
           onAdd={() => addSource.mutate()}
           onConfigure={() => setShowSettings(true)}
           onOpen={(item) => {
+            viewerOpenerId.current = item.id;
+            setSelectedItemId(item.id);
             setSelectedItem(item);
             setSelectedStartMs(
               searchResults.data?.results
@@ -314,24 +545,54 @@ export function HomePage() {
                 null
             );
           }}
+          onSelect={setSelectedItemId}
+          selectedItemId={selectedItemId}
         />
       </section>
 
+      <div aria-live="polite" className="command-status" role="status">
+        {commandStatus}
+      </div>
+
       <WorkspaceDialogs
+        cadenceEnabled={cadenceEnabled}
+        cadenceWindowMs={cadenceWindowMs}
         credentialStatus={credentialStatus}
         embeddingDimensionOptions={embeddingSettings.options}
         embeddingDimensions={embeddingSettings.dimensions}
         items={items}
         mediaRuntime={status.data?.mediaRuntime}
+        onCadenceEnabledChange={(enabled) => {
+          setCadenceEnabled(enabled);
+          localStorage.setItem("recall.cadence-enabled", String(enabled));
+        }}
+        onCadenceWindowChange={(milliseconds) => {
+          setCadenceWindowMs(milliseconds);
+          localStorage.setItem(
+            "recall.cadence-window-ms",
+            String(milliseconds)
+          );
+        }}
         onCloseSettings={() => setShowSettings(false)}
         onCloseViewer={() => {
           setSelectedItem(null);
           setSelectedStartMs(null);
+          requestAnimationFrame(() => {
+            const id = viewerOpenerId.current;
+            if (id) {
+              gridRef.current
+                ?.querySelector<HTMLElement>(
+                  `[data-media-id="${CSS.escape(id)}"]`
+                )
+                ?.focus();
+            }
+          });
         }}
         onConfirmRemove={(sourceId) => removeSource.mutate(sourceId)}
         onDismissRemove={() => setSourceToRemove(null)}
         onSelectItem={(item) => {
           setSelectedItem(item);
+          setSelectedItemId(item?.id ?? null);
           setSelectedStartMs(null);
         }}
         removePending={removeSource.isPending}
@@ -340,6 +601,9 @@ export function HomePage() {
         showSettings={showSettings}
         sourceToRemove={sourceToRemove}
       />
+      {showShortcuts ? (
+        <KeyboardShortcutsDialog onClose={() => setShowShortcuts(false)} />
+      ) : null}
     </main>
   );
 }
@@ -352,12 +616,16 @@ function resolvedEmbeddingSettings(status: AppStatus | undefined) {
 }
 
 function WorkspaceDialogs({
+  cadenceEnabled,
+  cadenceWindowMs,
   credentialStatus,
   embeddingDimensionOptions,
   embeddingDimensions,
   mediaRuntime,
   items,
   onCloseSettings,
+  onCadenceEnabledChange,
+  onCadenceWindowChange,
   onCloseViewer,
   onConfirmRemove,
   onDismissRemove,
@@ -368,12 +636,16 @@ function WorkspaceDialogs({
   showSettings,
   sourceToRemove,
 }: {
+  cadenceEnabled: boolean;
+  cadenceWindowMs: number;
   credentialStatus: CredentialStatus | undefined;
   embeddingDimensionOptions: number[];
   embeddingDimensions: number;
   mediaRuntime: MediaRuntimeInfo | undefined;
   items: MediaSummary[];
   onCloseSettings: () => void;
+  onCadenceEnabledChange: (enabled: boolean) => void;
+  onCadenceWindowChange: (milliseconds: number) => void;
   onCloseViewer: () => void;
   onConfirmRemove: (sourceId: string) => void;
   onDismissRemove: () => void;
@@ -390,11 +662,15 @@ function WorkspaceDialogs({
     <>
       {credentialStatus === "missing" || showSettings ? (
         <SettingsDialog
+          cadenceEnabled={cadenceEnabled}
+          cadenceWindowMs={cadenceWindowMs}
           configured={configured}
           dismissible={credentialStatus !== "missing"}
           embeddingDimensionOptions={embeddingDimensionOptions}
           embeddingDimensions={embeddingDimensions}
           mediaRuntime={mediaRuntime}
+          onCadenceEnabledChange={onCadenceEnabledChange}
+          onCadenceWindowChange={onCadenceWindowChange}
           onClose={onCloseSettings}
         />
       ) : null}
@@ -659,6 +935,9 @@ function MediaContent({
   onAdd,
   onConfigure,
   onOpen,
+  onSelect,
+  selectedItemId,
+  gridRef,
 }: {
   configured: boolean;
   error: unknown;
@@ -667,6 +946,9 @@ function MediaContent({
   onAdd: () => void;
   onConfigure: () => void;
   onOpen: (item: MediaSummary) => void;
+  onSelect: (id: string) => void;
+  selectedItemId: string | null;
+  gridRef: RefObject<HTMLUListElement | null>;
 }) {
   if (loading) {
     return (
@@ -712,35 +994,51 @@ function MediaContent({
     );
   }
   return (
-    <div className="media-grid">
+    <ul className="media-grid" ref={gridRef}>
       {items.map((item) => (
-        <MediaCard item={item} key={item.id} onOpen={() => onOpen(item)} />
+        <li key={item.id}>
+          <MediaCard
+            item={item}
+            onOpen={() => onOpen(item)}
+            onSelect={() => onSelect(item.id)}
+            selected={selectedItemId === item.id}
+          />
+        </li>
       ))}
-    </div>
+    </ul>
   );
 }
 
 function MediaCard({
   item,
   onOpen,
+  onSelect,
+  selected,
 }: {
   item: MediaSummary;
   onOpen: () => void;
+  onSelect: () => void;
+  selected: boolean;
 }) {
   const thumbnail = thumbnailSource(item.thumbnailUrl);
   return (
     <button
-      className="media-card"
-      onClick={onOpen}
+      aria-pressed={selected}
+      className={`media-card ${selected ? "selected" : ""}`}
+      data-media-id={item.id}
+      onClick={onSelect}
       onDoubleClick={onOpen}
+      tabIndex={selected ? 0 : -1}
       type="button"
     >
       <div className="media-frame">
         {thumbnail ? (
           <img
             alt=""
+            decoding="async"
             draggable={false}
             height={512}
+            loading="lazy"
             src={thumbnail}
             width={512}
           />
@@ -884,19 +1182,27 @@ function RetryOperationBanner({ operation }: { operation: Operation }) {
 }
 
 function SettingsDialog({
+  cadenceEnabled,
+  cadenceWindowMs,
   configured,
   dismissible,
   embeddingDimensionOptions,
   embeddingDimensions,
   mediaRuntime,
   onClose,
+  onCadenceEnabledChange,
+  onCadenceWindowChange,
 }: {
+  cadenceEnabled: boolean;
+  cadenceWindowMs: number;
   configured: boolean;
   dismissible: boolean;
   embeddingDimensionOptions: number[];
   embeddingDimensions: number;
   mediaRuntime: MediaRuntimeInfo | undefined;
   onClose: () => void;
+  onCadenceEnabledChange: (enabled: boolean) => void;
+  onCadenceWindowChange: (milliseconds: number) => void;
 }) {
   const queryClient = useQueryClient();
   const [apiKey, setApiKey] = useState("");
@@ -978,6 +1284,8 @@ function SettingsDialog({
         {!configured || activeTab === "general" ? (
           <GeneralSettingsPanel
             apiKey={apiKey}
+            cadenceEnabled={cadenceEnabled}
+            cadenceWindowMs={cadenceWindowMs}
             changeError={changeDimensions.error}
             changePending={changeDimensions.isPending}
             changeResult={changeDimensions.data}
@@ -987,6 +1295,8 @@ function SettingsDialog({
             mediaRuntime={mediaRuntime}
             onApiKeyChange={setApiKey}
             onApplyDimensions={() => changeDimensions.mutate()}
+            onCadenceEnabledChange={onCadenceEnabledChange}
+            onCadenceWindowChange={onCadenceWindowChange}
             onRemove={() => remove.mutate()}
             onSave={() => save.mutate()}
             onSelectedDimensionsChange={setSelectedDimensions}
@@ -1008,6 +1318,8 @@ function SettingsDialog({
 
 function GeneralSettingsPanel({
   apiKey,
+  cadenceEnabled,
+  cadenceWindowMs,
   changeError,
   changePending,
   changeResult,
@@ -1016,6 +1328,8 @@ function GeneralSettingsPanel({
   embeddingDimensions,
   mediaRuntime,
   onApiKeyChange,
+  onCadenceEnabledChange,
+  onCadenceWindowChange,
   onApplyDimensions,
   onRemove,
   onSave,
@@ -1025,6 +1339,8 @@ function GeneralSettingsPanel({
   selectedDimensions,
 }: {
   apiKey: string;
+  cadenceEnabled: boolean;
+  cadenceWindowMs: number;
   changeError: Error | null;
   changePending: boolean;
   changeResult:
@@ -1035,6 +1351,8 @@ function GeneralSettingsPanel({
   embeddingDimensions: number;
   mediaRuntime: MediaRuntimeInfo | undefined;
   onApiKeyChange: (value: string) => void;
+  onCadenceEnabledChange: (enabled: boolean) => void;
+  onCadenceWindowChange: (milliseconds: number) => void;
   onApplyDimensions: () => void;
   onRemove: () => void;
   onSave: () => void;
@@ -1045,6 +1363,27 @@ function GeneralSettingsPanel({
 }) {
   return (
     <div className="settings-panel" role="tabpanel">
+      <label className="setting-toggle" htmlFor="cadence-enabled">
+        <input
+          checked={cadenceEnabled}
+          id="cadence-enabled"
+          onChange={(event) => onCadenceEnabledChange(event.target.checked)}
+          type="checkbox"
+        />
+        Cadence-gated bare shortcuts
+      </label>
+      <label htmlFor="cadence-window">Cadence window</label>
+      <input
+        disabled={!cadenceEnabled}
+        id="cadence-window"
+        max={1000}
+        min={50}
+        onChange={(event) => onCadenceWindowChange(Number(event.target.value))}
+        step={10}
+        type="number"
+        value={cadenceWindowMs}
+      />
+      <p className="settings-hint">Milliseconds before a bare shortcut runs.</p>
       <label htmlFor="embedding-dimensions">Embedding dimensions</label>
       <select
         id="embedding-dimensions"

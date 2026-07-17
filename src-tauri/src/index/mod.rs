@@ -187,6 +187,45 @@ impl IndexingCoordinator {
             .set_operation_total(operation_id, discovered.candidates.len() as u64)?;
         let _ = app.emit("operation://progress", operation);
 
+        let unchanged_started = Instant::now();
+        let unchanged_candidates = discovered
+            .candidates
+            .iter()
+            .filter_map(|candidate| candidate.as_ref().ok())
+            .filter(|candidate| candidate.fingerprint_unchanged)
+            .collect::<Vec<_>>();
+        let fingerprint_unchanged_count = unchanged_candidates.len();
+        let skipped_paths = self.catalog.mark_unchanged_ready_for_scan(
+            source.id,
+            scan_generation,
+            &unchanged_candidates,
+        )?;
+        let skipped_count = skipped_paths.len();
+        if skipped_count > 0 {
+            let current_path = discovered.candidates.iter().rev().find_map(|candidate| {
+                candidate
+                    .as_ref()
+                    .ok()
+                    .filter(|candidate| skipped_paths.contains(&candidate.relative_path))
+                    .map(|candidate| candidate.relative_path.as_path())
+            });
+            let progress = self.catalog.advance_operation_by(
+                operation_id,
+                current_path,
+                skipped_count as u64,
+                0,
+            )?;
+            let _ = app.emit("operation://progress", progress);
+        }
+        tracing::info!(
+            operation_id = %operation_id,
+            fingerprint_unchanged_count,
+            skipped_count,
+            fallback_count = fingerprint_unchanged_count - skipped_count,
+            elapsed_ms = unchanged_started.elapsed().as_millis(),
+            "unchanged media reconciliation completed"
+        );
+
         let mut candidates = discovered.candidates.into_iter().enumerate();
         let mut candidates_exhausted = false;
         let mut workers = JoinSet::new();
@@ -211,6 +250,9 @@ impl IndexingCoordinator {
                         continue;
                     }
                 };
+                if skipped_paths.contains(&candidate.relative_path) {
+                    continue;
+                }
                 let relative_path = candidate.relative_path.clone();
                 let item = self.catalog.upsert_discovered_for_scan(
                     source.id,

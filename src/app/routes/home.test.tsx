@@ -26,6 +26,8 @@ const mocks = vi.hoisted(() => ({
   apiUsage: vi.fn(),
   cancelOperation: vi.fn(),
   chooseFolder: vi.fn(),
+  copyOriginalFile: vi.fn(),
+  copyOriginalPath: vi.fn(),
   embeddingBatches: vi.fn(),
   media: vi.fn(),
   mediaAssetPath: vi.fn(),
@@ -160,6 +162,8 @@ beforeEach(() => {
   });
   mocks.search.mockResolvedValue({ incomplete: false, query: "", results: [] });
   mocks.chooseFolder.mockResolvedValue(null);
+  mocks.copyOriginalFile.mockResolvedValue("river.jpg");
+  mocks.copyOriginalPath.mockResolvedValue(undefined);
   mocks.mediaAssetPath.mockResolvedValue("asset://original.jpg");
   mocks.setEmbeddingDimensions.mockResolvedValue({
     embeddingDimensions: 1536,
@@ -395,7 +399,7 @@ describe("Recall workspace", () => {
     fireEvent.change(search, { target: { value: "green river" } });
     fireEvent.submit(search.closest("form") as HTMLFormElement);
     expect(await screen.findByText("2 semantic matches")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: RIVER_FILE }));
+    fireEvent.doubleClick(screen.getByRole("button", { name: RIVER_FILE }));
     expect(
       await screen.findByRole("dialog", { name: "river.jpg" })
     ).toBeVisible();
@@ -404,6 +408,85 @@ describe("Recall workspace", () => {
     expect(
       await screen.findByRole("dialog", { name: "forest.jpg" })
     ).toBeVisible();
+  });
+
+  it("types from a selected card, submits explicitly, and enters results", async () => {
+    mocks.media.mockResolvedValue({
+      items: [item, secondItem],
+      limit: 500,
+      offset: 0,
+      total: 2,
+    });
+    render(<HomePage />, { wrapper: wrapper() });
+    const card = await screen.findByRole("button", { name: RIVER_FILE });
+    card.focus();
+
+    fireEvent.keyDown(card, { key: "g" });
+    const search = screen.getByRole("textbox", { name: SEARCH_MEDIA });
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue("g");
+    expect(mocks.search).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(search, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.search).toHaveBeenCalledWith("g", undefined)
+    );
+  });
+
+  it("selects on click, previews on Enter, and copies only outside editors", async () => {
+    mocks.media.mockResolvedValue({
+      items: [item],
+      limit: 500,
+      offset: 0,
+      total: 1,
+    });
+    render(<HomePage />, { wrapper: wrapper() });
+    const card = await screen.findByRole("button", { name: RIVER_FILE });
+    fireEvent.click(card);
+    expect(screen.queryByRole("dialog", { name: "river.jpg" })).toBeNull();
+
+    card.focus();
+    fireEvent.keyDown(card, { key: "c", ctrlKey: true });
+    await waitFor(() => expect(mocks.copyOriginalFile).toHaveBeenCalledOnce());
+    fireEvent.keyDown(card, { key: "Enter" });
+    expect(
+      await screen.findByRole("dialog", { name: "river.jpg" })
+    ).toBeVisible();
+
+    fireEvent.keyDown(screen.getByRole("button", { name: "Close viewer" }), {
+      key: "Escape",
+    });
+    const search = screen.getByRole("textbox", { name: SEARCH_MEDIA });
+    search.focus();
+    fireEvent.keyDown(search, { key: "c", ctrlKey: true });
+    expect(mocks.copyOriginalFile).toHaveBeenCalledOnce();
+  });
+
+  it("resolves slash cadence as either typing or focus search", async () => {
+    mocks.media.mockResolvedValue({
+      items: [item],
+      limit: 500,
+      offset: 0,
+      total: 1,
+    });
+    render(<HomePage />, { wrapper: wrapper() });
+    const card = await screen.findByRole("button", { name: RIVER_FILE });
+    const search = screen.getByRole("textbox", { name: SEARCH_MEDIA });
+    card.focus();
+    vi.useFakeTimers();
+    try {
+      fireEvent.keyDown(card, { key: "/" });
+      expect(card).toHaveFocus();
+      fireEvent.keyDown(card, { key: "a" });
+      expect(search).toHaveValue("/a");
+
+      card.focus();
+      fireEvent.keyDown(card, { key: "/" });
+      act(() => vi.advanceTimersByTime(150));
+      expect(search).toHaveFocus();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("labels static and animated GIF sources differently", async () => {

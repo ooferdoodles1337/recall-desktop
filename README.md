@@ -157,3 +157,5 @@ The common Gyan `full_build` installed by WinGet is GPL-enabled and is suitable 
 ## Architecture
 
 Rust services under `src-tauri/src` own filesystem access, metadata parsing, indexing, credentials, SQLite, vector search, and Tauri commands. Frontend JavaScript receives typed summaries and scoped asset paths only; it cannot request arbitrary filesystem paths.
+
+The planned keyboard interaction model and default keymap are documented in [docs/keyboard-interaction-plan.md](docs/keyboard-interaction-plan.md).

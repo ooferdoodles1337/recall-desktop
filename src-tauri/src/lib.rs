@@ -1,4 +1,5 @@
 mod catalog;
+mod clipboard;
 mod commands;
 mod config;
 mod database;
@@ -72,6 +73,8 @@ pub fn run() {
             commands::search_assets,
             commands::open_original,
             commands::reveal_original,
+            commands::copy_original_file,
+            commands::copy_original_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Recall");

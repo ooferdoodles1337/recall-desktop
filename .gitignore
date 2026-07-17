@@ -25,7 +25,8 @@ dist-ssr
 *.sw?
 
 # Local product and implementation documents
-docs/
+docs/*
+!docs/keyboard-interaction-plan.md
 graphify-out/
 
 # Codex/local performance experiments and generated benchmark artifacts

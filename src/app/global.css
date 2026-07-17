@@ -399,6 +399,11 @@ button {
   gap: 8px;
   align-items: center;
 }
+.result-count {
+  font-size: 12px;
+  color: #7a857e;
+  white-space: nowrap;
+}
 .rescan-button {
   display: inline-flex;
   gap: 6px;
@@ -435,14 +440,30 @@ button {
   grid-template-columns: repeat(auto-fill, minmax(155px, 1fr));
   gap: 19px 14px;
   padding: 0 28px 34px;
+  margin: 0;
+  list-style: none;
+}
+.media-grid > li {
+  contain-intrinsic-size: 210px;
+  content-visibility: auto;
 }
 .media-card {
   min-width: 0;
   padding: 0;
   text-align: left;
   cursor: pointer;
+  outline: 2px solid transparent;
+  outline-offset: 3px;
   background: transparent;
   border: 0;
+  border-radius: 10px;
+}
+.media-card.selected {
+  outline-color: #5b8568;
+}
+.media-card:focus-visible {
+  outline-color: #1d5fba;
+  box-shadow: 0 0 0 4px #1d5fba24;
 }
 .media-frame {
   position: relative;
@@ -586,6 +607,57 @@ button {
   background: #111914aa;
   backdrop-filter: blur(8px);
 }
+.command-status {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 50;
+  min-height: 0;
+  padding: 9px 12px;
+  font-size: 12px;
+  color: white;
+  pointer-events: none;
+  background: #19251d;
+  border-radius: 8px;
+  box-shadow: 0 8px 30px #1118;
+}
+.command-status:empty {
+  display: none;
+}
+.shortcuts-card {
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+}
+.shortcut-group h3 {
+  margin: 22px 0 8px;
+  font-size: 11px;
+  color: #718078;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+.shortcut-group dl,
+.shortcut-group dd {
+  margin: 0;
+}
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 36px;
+  border-top: 1px solid #e5e9e4;
+}
+.shortcut-group dt {
+  font-size: 13px;
+}
+.shortcut-group kbd {
+  min-width: 54px;
+  padding: 3px 6px;
+  font-size: 11px;
+  text-align: center;
+  background: #eef1ed;
+  border: 1px solid #dce2db;
+  border-radius: 5px;
+}
 .settings-card {
   position: relative;
   width: min(500px, 100%);
@@ -656,6 +728,17 @@ button {
   background: white;
   border: 1px solid #d5dbd5;
   border-radius: 9px;
+}
+.settings-card .setting-toggle {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  margin-bottom: 14px;
+}
+.settings-card .setting-toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
 }
 .settings-card input:focus,
 .settings-card select:focus {

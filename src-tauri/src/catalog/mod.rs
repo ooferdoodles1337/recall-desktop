@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -65,6 +65,7 @@ pub struct DiscoveredMedia {
     pub file_size: u64,
     pub modified_at: DateTime<Utc>,
     pub content_hash: String,
+    pub fingerprint_unchanged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +293,119 @@ impl CatalogRepository {
         })?;
         rows.collect::<rusqlite::Result<HashMap<_, _>>>()
             .map_err(Into::into)
+    }
+
+    pub fn mark_unchanged_ready_for_scan(
+        &self,
+        source_id: Uuid,
+        scan_generation: i64,
+        candidates: &[&DiscoveredMedia],
+    ) -> Result<HashSet<PathBuf>> {
+        if candidates.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let mut connection = self.database.connect()?;
+        let now = Utc::now().to_rfc3339();
+        let dimensions = self.embedding_dimensions() as i64;
+        let transaction = connection.transaction()?;
+        transaction.execute_batch(
+            "CREATE TEMP TABLE scan_unchanged_candidates(
+                 relative_path TEXT PRIMARY KEY,
+                 filename TEXT NOT NULL,
+                 mime_type TEXT NOT NULL,
+                 media_type TEXT NOT NULL,
+                 source_format TEXT NOT NULL,
+                 file_size INTEGER NOT NULL,
+                 modified_at TEXT NOT NULL,
+                 content_hash TEXT NOT NULL
+             ) WITHOUT ROWID;",
+        )?;
+        {
+            let mut insert = transaction.prepare(
+                "INSERT INTO scan_unchanged_candidates(
+                     relative_path, filename, mime_type, media_type, source_format,
+                     file_size, modified_at, content_hash
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for candidate in candidates {
+                insert.execute(params![
+                    candidate.relative_path.to_string_lossy(),
+                    candidate.filename,
+                    candidate.mime_type,
+                    candidate.media_type.as_str(),
+                    candidate.source_format,
+                    candidate.file_size,
+                    candidate.modified_at.to_rfc3339(),
+                    candidate.content_hash,
+                ])?;
+            }
+        }
+
+        let skipped = {
+            let mut statement = transaction.prepare(
+                "WITH vector_state AS (
+                     SELECT media.row_id AS media_row_id,
+                            COUNT(embeddings.row_id) AS all_vectors,
+                            COALESCE(SUM(CASE
+                                WHEN embeddings.model = ?1
+                                 AND embeddings.dimensions = ?2
+                                 AND embeddings.prompt_version = ?3
+                                THEN 1 ELSE 0 END), 0) AS current_vectors,
+                            COALESCE(SUM(CASE WHEN content.embedding_row_id IS NOT NULL
+                                              THEN 1 ELSE 0 END), 0) +
+                            COALESCE(SUM(CASE WHEN metadata.embedding_row_id IS NOT NULL
+                                              THEN 1 ELSE 0 END), 0) AS stored_vectors
+                     FROM media_items media
+                     JOIN scan_unchanged_candidates candidate
+                       ON candidate.relative_path = media.relative_path
+                      AND candidate.filename = media.filename
+                      AND candidate.mime_type = media.mime_type
+                      AND candidate.media_type = media.media_type
+                      AND candidate.source_format = media.source_format
+                      AND candidate.file_size = media.file_size
+                      AND candidate.modified_at = media.modified_at
+                      AND candidate.content_hash = media.content_hash
+                     JOIN embedding_units units ON units.media_row_id = media.row_id
+                     LEFT JOIN embeddings ON embeddings.unit_row_id = units.row_id
+                     LEFT JOIN content_vectors content
+                            ON content.embedding_row_id = embeddings.row_id
+                     LEFT JOIN metadata_vectors metadata
+                            ON metadata.embedding_row_id = embeddings.row_id
+                     WHERE media.source_id = ?6
+                       AND media.index_status = 'ready'
+                       AND media.source_format != 'unknown'
+                     GROUP BY media.row_id
+                 )
+                 UPDATE media_items
+                    SET availability = 'available', missing_since = NULL,
+                        last_seen_generation = ?4, updated_at = ?5
+                  WHERE row_id IN (
+                      SELECT state.media_row_id
+                        FROM vector_state state
+                       WHERE state.current_vectors >= 2
+                         AND state.current_vectors = state.all_vectors
+                         AND state.stored_vectors = state.current_vectors
+                  )
+                 RETURNING relative_path",
+            )?;
+            let rows = statement
+                .query_map(
+                    params![
+                        MODEL_ID,
+                        dimensions,
+                        PROMPT_VERSION,
+                        scan_generation,
+                        now,
+                        source_id.to_string(),
+                    ],
+                    |row| Ok(PathBuf::from(row.get::<_, String>(0)?)),
+                )?
+                .collect::<rusqlite::Result<HashSet<_>>>()?;
+            rows
+        };
+        transaction.commit()?;
+        Ok(skipped)
     }
 
     pub fn record_source_monitor_error(
@@ -1407,9 +1521,9 @@ impl CatalogRepository {
         let bytes = embedding_bytes(query);
         let candidate_limit = limit.saturating_mul(VECTOR_RERANK_MULTIPLIER).max(limit);
         if dirty {
-            let rows = exact_vector_search(&connection, table, &bytes, candidate_limit)?;
+            let mut rows = exact_vector_search(&connection, table, &bytes, candidate_limit)?;
             let raw_candidates = rows.len();
-            let filtered = filter_available_rows(&connection, rows, limit)?;
+            rows.truncate(limit);
             tracing::debug!(
                 kind = kind.as_str(),
                 backend = "exact_dirty_fallback",
@@ -1417,10 +1531,10 @@ impl CatalogRepository {
                 requested_limit = limit,
                 candidate_limit,
                 raw_candidates,
-                result_count = filtered.len(),
+                result_count = rows.len(),
                 "vector search completed"
             );
-            return Ok(filtered);
+            return Ok(rows);
         }
 
         let result = match quantized_vector_search(
@@ -1430,10 +1544,10 @@ impl CatalogRepository {
             &bytes,
             candidate_limit,
         ) {
-            Ok(rows) => {
+            Ok(mut rows) => {
                 let raw_candidates = rows.len();
-                let filtered = filter_available_rows(&connection, rows, limit)?;
-                (filtered, "quantized", raw_candidates)
+                rows.truncate(limit);
+                (rows, "quantized", raw_candidates)
             }
             Err(error) => {
                 tracing::warn!(kind = kind.as_str(), error = %error, "quantized search failed; using exact scan");
@@ -1441,10 +1555,10 @@ impl CatalogRepository {
                     "UPDATE vector_index_state SET dirty = 1, updated_at = ?2 WHERE kind = ?1",
                     params![kind.as_str(), Utc::now().to_rfc3339()],
                 )?;
-                let rows = exact_vector_search(&connection, table, &bytes, candidate_limit)?;
+                let mut rows = exact_vector_search(&connection, table, &bytes, candidate_limit)?;
                 let raw_candidates = rows.len();
-                let filtered = filter_available_rows(&connection, rows, limit)?;
-                (filtered, "exact_error_fallback", raw_candidates)
+                rows.truncate(limit);
+                (rows, "exact_error_fallback", raw_candidates)
             }
         };
         tracing::debug!(
@@ -1703,13 +1817,29 @@ impl CatalogRepository {
         current_path: Option<&Path>,
         failed: bool,
     ) -> Result<Operation> {
+        self.advance_operation_by(id, current_path, 1, u64::from(failed))
+    }
+
+    pub fn advance_operation_by(
+        &self,
+        id: Uuid,
+        current_path: Option<&Path>,
+        completed: u64,
+        failed: u64,
+    ) -> Result<Operation> {
+        if failed > completed {
+            return Err(RecallError::Internal(
+                "failed operation increment exceeds completed increment".into(),
+            ));
+        }
         let connection = self.database.connect()?;
         connection.execute(
-            "UPDATE operations SET completed_items = completed_items + 1,
-                    failed_items = failed_items + ?2, current_path = ?3 WHERE id = ?1",
+            "UPDATE operations SET completed_items = completed_items + ?2,
+                    failed_items = failed_items + ?3, current_path = ?4 WHERE id = ?1",
             params![
                 id.to_string(),
-                if failed { 1 } else { 0 },
+                completed,
+                failed,
                 current_path.map(|path| path.to_string_lossy()),
             ],
         )?;
@@ -1830,7 +1960,9 @@ fn exact_vector_search(
         "SELECT units.media_row_id, units.id, units.representation, units.start_ms, units.end_ms, candidate.distance
          FROM vector_full_scan('{table}', 'embedding', ?1, ?2) candidate
          JOIN embeddings ON embeddings.row_id = candidate.rowid
-         JOIN embedding_units units ON units.row_id = embeddings.unit_row_id"
+         JOIN embedding_units units ON units.row_id = embeddings.unit_row_id
+         JOIN media_items media ON media.row_id = units.media_row_id AND media.availability = 'available'
+         ORDER BY candidate.distance, candidate.rowid"
     );
     let mut statement = connection.prepare(&sql)?;
     let rows = statement.query_map(params![query, limit as i64], |row| {
@@ -1860,7 +1992,8 @@ fn quantized_vector_search(
          FROM vector_quantize_scan('{table}', 'embedding', ?1, ?2) AS candidate \
          JOIN {table} AS source ON source.rowid = candidate.rowid \
          JOIN embeddings ON embeddings.row_id = source.embedding_row_id \
-         JOIN embedding_units units ON units.row_id = embeddings.unit_row_id"
+         JOIN embedding_units units ON units.row_id = embeddings.unit_row_id \
+         JOIN media_items media ON media.row_id = units.media_row_id AND media.availability = 'available'"
     );
     let mut statement = connection.prepare(&sql)?;
     let rows = statement
@@ -1898,26 +2031,6 @@ fn quantized_vector_search(
     });
     ranked.truncate(limit);
     Ok(ranked)
-}
-
-fn filter_available_rows(
-    connection: &rusqlite::Connection,
-    rows: Vec<RankedRow>,
-    limit: usize,
-) -> Result<Vec<RankedRow>> {
-    let mut statement = connection
-        .prepare("SELECT availability = 'available' FROM media_items WHERE row_id = ?1")?;
-    let mut available = Vec::with_capacity(limit);
-    for row in rows {
-        let include: bool = statement.query_row([row.media_row_id], |value| value.get(0))?;
-        if include {
-            available.push(row);
-            if available.len() == limit {
-                break;
-            }
-        }
-    }
-    Ok(available)
 }
 
 fn cosine_distance(query: &[f32], embedding: &[u8]) -> Result<f32> {
@@ -2208,6 +2321,7 @@ mod tests {
             file_size: 42,
             modified_at,
             content_hash: hash.into(),
+            fingerprint_unchanged: false,
         }
     }
 
@@ -2427,6 +2541,110 @@ mod tests {
             repository.embedding_presence(item.row_id).unwrap(),
             (false, false)
         );
+    }
+
+    #[test]
+    fn bulk_unchanged_reconciliation_touches_only_ready_consistent_media() {
+        let (_directory, repository, source) = test_repository();
+        let modified_at = Utc::now();
+        let first_generation = repository.begin_source_scan(source.id).unwrap();
+        let item = repository
+            .upsert_discovered_for_scan(
+                source.id,
+                &candidate(modified_at, "hash-a"),
+                Some(first_generation),
+            )
+            .unwrap();
+        let vector = vec![0.0; EMBEDDING_DIMENSIONS];
+        repository
+            .store_embedding(item.row_id, EmbeddingKind::Content, &vector)
+            .unwrap();
+        repository
+            .store_embedding(item.row_id, EmbeddingKind::Metadata, &vector)
+            .unwrap();
+        repository
+            .set_status(item.id, IndexStatus::Ready, None)
+            .unwrap();
+        repository
+            .finish_source_scan(source.id, first_generation, true)
+            .unwrap();
+
+        let second_generation = repository.begin_source_scan(source.id).unwrap();
+        let mut unchanged = candidate(modified_at, "hash-a");
+        unchanged.fingerprint_unchanged = true;
+        let skipped = repository
+            .mark_unchanged_ready_for_scan(source.id, second_generation, &[&unchanged])
+            .unwrap();
+
+        assert_eq!(skipped, HashSet::from([PathBuf::from("photo.jpg")]));
+        assert!(repository
+            .finish_source_scan(source.id, second_generation, true)
+            .unwrap()
+            .is_empty());
+        let reconciled = repository.get_media(item.id).unwrap();
+        assert_eq!(reconciled.index_status, IndexStatus::Ready);
+        assert_eq!(reconciled.availability, MediaAvailability::Available);
+    }
+
+    #[test]
+    fn bulk_unchanged_reconciliation_rejects_incomplete_or_mismatched_state() {
+        let (_directory, repository, source) = test_repository();
+        let modified_at = Utc::now();
+        let first_generation = repository.begin_source_scan(source.id).unwrap();
+        let item = repository
+            .upsert_discovered_for_scan(
+                source.id,
+                &candidate(modified_at, "hash-a"),
+                Some(first_generation),
+            )
+            .unwrap();
+        repository
+            .store_embedding(
+                item.row_id,
+                EmbeddingKind::Content,
+                &vec![0.0; EMBEDDING_DIMENSIONS],
+            )
+            .unwrap();
+        repository
+            .set_status(item.id, IndexStatus::Ready, None)
+            .unwrap();
+        repository
+            .finish_source_scan(source.id, first_generation, true)
+            .unwrap();
+
+        let second_generation = repository.begin_source_scan(source.id).unwrap();
+        let mut incomplete = candidate(modified_at, "hash-a");
+        incomplete.fingerprint_unchanged = true;
+        let mut mismatched = candidate(modified_at, "different-hash");
+        mismatched.fingerprint_unchanged = true;
+        assert!(repository
+            .mark_unchanged_ready_for_scan(source.id, second_generation, &[&incomplete])
+            .unwrap()
+            .is_empty());
+        assert!(repository
+            .mark_unchanged_ready_for_scan(source.id, second_generation, &[&mismatched])
+            .unwrap()
+            .is_empty());
+
+        let fallback = repository
+            .upsert_discovered_for_scan(source.id, &incomplete, Some(second_generation))
+            .unwrap();
+        assert_eq!(fallback.index_status, IndexStatus::Pending);
+    }
+
+    #[test]
+    fn operation_progress_can_advance_in_one_batch() {
+        let (_directory, repository, source) = test_repository();
+        let operation = repository.create_operation(source.id, "scan").unwrap();
+        repository.set_operation_total(operation.id, 10).unwrap();
+
+        let progress = repository
+            .advance_operation_by(operation.id, Some(Path::new("last.jpg")), 7, 2)
+            .unwrap();
+
+        assert_eq!(progress.completed_items, 7);
+        assert_eq!(progress.failed_items, 2);
+        assert_eq!(progress.current_path, Some(PathBuf::from("last.jpg")));
     }
 
     #[test]

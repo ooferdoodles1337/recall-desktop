@@ -291,6 +291,10 @@ export const api = {
   openOriginal: (mediaId: string) => invoke<void>("open_original", { mediaId }),
   revealOriginal: (mediaId: string) =>
     invoke<void>("reveal_original", { mediaId }),
+  copyOriginalFile: (mediaId: string) =>
+    invoke<string>("copy_original_file", { mediaId }),
+  copyOriginalPath: (mediaId: string) =>
+    invoke<void>("copy_original_path", { mediaId }),
 };
 
 export function thumbnailSource(path: string | null): string | null {

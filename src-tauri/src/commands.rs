@@ -407,3 +407,29 @@ pub fn reveal_original(app: AppHandle, state: State<'_, AppState>, media_id: Uui
         .reveal_item_in_dir(path)
         .map_err(|error| RecallError::Filesystem(std::io::Error::other(error)))
 }
+
+#[tauri::command]
+pub fn copy_original_file(state: State<'_, AppState>, media_id: Uuid) -> Result<String> {
+    let path = state.catalog.absolute_media_path(media_id)?;
+    if !path.is_file() {
+        return Err(RecallError::InvalidInput(
+            "Original file is unavailable".into(),
+        ));
+    }
+    crate::clipboard::copy_file(&path)?;
+    Ok(path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into()))
+}
+
+#[tauri::command]
+pub fn copy_original_path(state: State<'_, AppState>, media_id: Uuid) -> Result<()> {
+    let path = state.catalog.absolute_media_path(media_id)?;
+    if !path.is_file() {
+        return Err(RecallError::InvalidInput(
+            "Original file is unavailable".into(),
+        ));
+    }
+    crate::clipboard::copy_text(&path.to_string_lossy())
+}

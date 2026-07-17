@@ -1470,6 +1470,7 @@ fn classify(
         let unchanged = known.get(&relative_path).filter(|known| {
             known.file_size == metadata.len() && known.modified_at == modified_at.to_rfc3339()
         });
+        let fingerprint_unchanged = unchanged.is_some();
         let content_hash = match unchanged {
             Some(known) => known.content_hash.clone(),
             None => hash_file(path)?,
@@ -1497,6 +1498,7 @@ fn classify(
             file_size: metadata.len(),
             modified_at,
             content_hash,
+            fingerprint_unchanged,
         })
     })())
 }
@@ -1571,6 +1573,39 @@ mod tests {
         assert!(classify(root, Path::new("C:/library/podcast.FLAC"), &known).is_some());
         assert!(classify(root, Path::new("C:/library/song.M4A"), &known).is_some());
         assert!(classify(root, Path::new("C:/library/notes.txt"), &known).is_none());
+    }
+
+    #[test]
+    fn classification_marks_only_matching_filesystem_fingerprints_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("photo.jpg");
+        std::fs::write(&path, b"not actually a jpeg").unwrap();
+        let metadata = path.metadata().unwrap();
+        let relative_path = PathBuf::from("photo.jpg");
+        let known = std::collections::HashMap::from([(
+            relative_path.clone(),
+            KnownFile {
+                file_size: metadata.len(),
+                modified_at: DateTime::<Utc>::from(metadata.modified().unwrap()).to_rfc3339(),
+                content_hash: "cached-hash".into(),
+            },
+        )]);
+
+        let unchanged = classify(directory.path(), &path, &known).unwrap().unwrap();
+        assert!(unchanged.fingerprint_unchanged);
+        assert_eq!(unchanged.content_hash, "cached-hash");
+
+        let stale = std::collections::HashMap::from([(
+            relative_path,
+            KnownFile {
+                file_size: metadata.len(),
+                modified_at: DateTime::<Utc>::UNIX_EPOCH.to_rfc3339(),
+                content_hash: "stale-hash".into(),
+            },
+        )]);
+        let changed = classify(directory.path(), &path, &stale).unwrap().unwrap();
+        assert!(!changed.fingerprint_unchanged);
+        assert_ne!(changed.content_hash, "stale-hash");
     }
 
     #[test]
