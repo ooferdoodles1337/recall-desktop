@@ -31,3 +31,10 @@ graphify-out/
 
 # Codex/local performance experiments and generated benchmark artifacts
 .scratch/
+
+# Agent / AI assistant local config
+.opencode/
+.claude/
+.cursor/
+.aider*
+.continue/
