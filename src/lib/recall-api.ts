@@ -239,22 +239,27 @@ export const api = {
   operations: () => invoke<Operation[]>("list_recent_operations"),
   embeddingBatches: () => invoke<EmbeddingBatchJob[]>("list_embedding_batches"),
   apiUsage: () => invoke<ApiUsageSummary>("get_api_usage"),
-  media: (sourceId?: string, mediaType?: MediaType) =>
+  media: (sourceId?: string, mediaType?: MediaType, offset = 0, limit = 100) =>
     invoke<Page<MediaSummary>>("list_media", {
       input: {
         sourceId: sourceId ?? null,
         mediaType: mediaType ?? null,
-        offset: 0,
-        limit: 500,
+        offset,
+        limit,
       },
     }),
-  missingMedia: (sourceId?: string, mediaType?: MediaType) =>
+  missingMedia: (
+    sourceId?: string,
+    mediaType?: MediaType,
+    offset = 0,
+    limit = 100
+  ) =>
     invoke<Page<MediaSummary>>("list_missing_media", {
       input: {
         sourceId: sourceId ?? null,
         mediaType: mediaType ?? null,
-        offset: 0,
-        limit: 500,
+        offset,
+        limit,
       },
     }),
   assets: (sourceId?: string, assetType?: AssetType) =>

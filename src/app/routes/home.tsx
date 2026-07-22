@@ -1,4 +1,10 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
@@ -22,7 +28,9 @@ import {
 } from "lucide-react";
 import {
   type FormEvent,
+  memo,
   type RefObject,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -47,6 +55,22 @@ import {
 } from "@/lib/recall-api";
 
 type LibraryFilter = "all" | MediaType;
+
+const MEDIA_PAGE_SIZE = 100;
+const WORKSPACE_QUERY_KEYS = [
+  "status",
+  "sources",
+  "operations",
+  "embedding-batches",
+  "media",
+  "search",
+];
+
+function invalidateQueryKeys(queryClient: QueryClient, keys: string[]) {
+  return Promise.all(
+    keys.map((key) => queryClient.invalidateQueries({ queryKey: [key] }))
+  );
+}
 
 function lastItem<T>(items: T[]) {
   let last: T | undefined;
@@ -125,9 +149,21 @@ export function HomePage() {
     refetchInterval: 30_000,
   });
   const mediaType = libraryFilter === "all" ? undefined : libraryFilter;
-  const media = useQuery({
+  const media = useInfiniteQuery({
     queryKey: ["media", selectedSource, mediaType, showMissing],
-    queryFn: () => loadLibraryMedia(showMissing, selectedSource, mediaType),
+    queryFn: ({ pageParam }) =>
+      loadLibraryMedia(
+        showMissing,
+        selectedSource,
+        mediaType,
+        pageParam,
+        MEDIA_PAGE_SIZE
+      ),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage) => {
+      const nextOffset = lastPage.offset + lastPage.items.length;
+      return nextOffset < lastPage.total ? nextOffset : undefined;
+    },
   });
   const searchResults = useQuery({
     queryKey: ["search", activeQuery, mediaType],
@@ -138,7 +174,7 @@ export function HomePage() {
   useEffect(() => {
     let disposed = false;
     const invalidationTimers = new Map<string, number>();
-    const scheduleInvalidation = (key: string) => {
+    const scheduleInvalidation = (key: string, delay = 250) => {
       const existing = invalidationTimers.get(key);
       if (existing !== undefined) {
         window.clearTimeout(existing);
@@ -148,35 +184,40 @@ export function HomePage() {
         window.setTimeout(() => {
           invalidationTimers.delete(key);
           queryClient.invalidateQueries({ queryKey: [key] });
-        }, 120)
+        }, delay)
       );
+    };
+    const scheduleWorkspaceInvalidation = () => {
+      for (const key of WORKSPACE_QUERY_KEYS) {
+        const delay = key === "media" || key === "search" ? 750 : 250;
+        scheduleInvalidation(key, delay);
+      }
     };
     const subscriptions = Promise.all([
       listen<Operation>("operation://progress", () => {
         scheduleInvalidation("operations");
-        scheduleInvalidation("media");
       }),
       listen<Operation>("operation://completed", () => {
-        queryClient.invalidateQueries();
+        scheduleWorkspaceInvalidation();
       }),
       listen<Operation>("operation://failed", () => {
-        queryClient.invalidateQueries();
+        scheduleWorkspaceInvalidation();
       }),
       listen<string>("catalog://item-ready", () => {
-        scheduleInvalidation("media");
+        scheduleInvalidation("media", 750);
       }),
       listen<string>("catalog://asset-updated", () => {
-        scheduleInvalidation("media");
-        scheduleInvalidation("search");
+        scheduleInvalidation("media", 750);
+        scheduleInvalidation("search", 750);
       }),
       listen<string>("catalog://source-reconciled", () => {
         scheduleInvalidation("sources");
-        scheduleInvalidation("media");
+        scheduleInvalidation("media", 750);
       }),
       listen<number>("embedding-batches://updated", () => {
         scheduleInvalidation("embedding-batches");
-        scheduleInvalidation("media");
-        scheduleInvalidation("search");
+        scheduleInvalidation("media", 750);
+        scheduleInvalidation("search", 750);
       }),
     ]);
     return () => {
@@ -208,7 +249,12 @@ export function HomePage() {
       if (source) {
         setSelectedSource(source.id);
       }
-      queryClient.invalidateQueries();
+      invalidateQueryKeys(queryClient, [
+        "status",
+        "sources",
+        "operations",
+        "media",
+      ]);
     },
   });
   const rescanSource = useMutation({
@@ -221,7 +267,7 @@ export function HomePage() {
     onSuccess: () => {
       setSelectedSource(undefined);
       setSourceToRemove(null);
-      queryClient.invalidateQueries();
+      invalidateQueryKeys(queryClient, ["status", "sources", "media"]);
     },
   });
 
@@ -241,7 +287,7 @@ export function HomePage() {
     sources.data,
     selectedSource,
     searchResults.data?.results.length ?? 0,
-    media.data?.total ?? 0
+    media.data?.pages[0]?.total ?? 0
   );
   const credentialStatus = status.data?.credentialStatus;
   const isConfigured = credentialStatus === "configured";
@@ -256,6 +302,23 @@ export function HomePage() {
       !["completed", "failed", "canceled", "expired"].includes(batch.state)
   );
 
+  const openSettings = useCallback(() => setShowSettings(true), []);
+  const openItem = useCallback(
+    (item: MediaSummary) => {
+      viewerOpenerId.current = item.id;
+      setSelectedItemId(item.id);
+      setSelectedItem(item);
+      setSelectedStartMs(
+        searchResults.data?.results
+          .find((result) => result.item.id === item.id)
+          ?.matches?.find((match) => match.startMs !== null)?.startMs ?? null
+      );
+    },
+    [searchResults.data]
+  );
+  const loadMoreMedia = useCallback(() => {
+    media.fetchNextPage().catch(() => undefined);
+  }, [media.fetchNextPage]);
   function submitSearch(event?: FormEvent, focusAfter?: "first" | "last") {
     event?.preventDefault();
     const nextQuery = queryText.trim();
@@ -530,21 +593,14 @@ export function HomePage() {
           configured={isConfigured}
           error={activeQuery ? searchResults.error : media.error}
           gridRef={gridRef}
+          hasMore={!activeQuery && media.hasNextPage}
           items={items}
           loading={activeQuery ? searchResults.isLoading : media.isLoading}
-          onAdd={() => addSource.mutate()}
-          onConfigure={() => setShowSettings(true)}
-          onOpen={(item) => {
-            viewerOpenerId.current = item.id;
-            setSelectedItemId(item.id);
-            setSelectedItem(item);
-            setSelectedStartMs(
-              searchResults.data?.results
-                .find((result) => result.item.id === item.id)
-                ?.matches?.find((match) => match.startMs !== null)?.startMs ??
-                null
-            );
-          }}
+          loadingMore={media.isFetchingNextPage}
+          onAdd={addSource.mutate}
+          onConfigure={openSettings}
+          onLoadMore={loadMoreMedia}
+          onOpen={openItem}
           onSelect={setSelectedItemId}
           selectedItemId={selectedItemId}
         />
@@ -927,13 +983,16 @@ function Sidebar({
   );
 }
 
-function MediaContent({
+const MediaContent = memo(function MediaContent({
   configured,
   error,
+  hasMore,
   items,
   loading,
+  loadingMore,
   onAdd,
   onConfigure,
+  onLoadMore,
   onOpen,
   onSelect,
   selectedItemId,
@@ -941,10 +1000,13 @@ function MediaContent({
 }: {
   configured: boolean;
   error: unknown;
+  hasMore: boolean;
   items: MediaSummary[];
   loading: boolean;
+  loadingMore: boolean;
   onAdd: () => void;
   onConfigure: () => void;
+  onLoadMore: () => void;
   onOpen: (item: MediaSummary) => void;
   onSelect: (id: string) => void;
   selectedItemId: string | null;
@@ -994,30 +1056,43 @@ function MediaContent({
     );
   }
   return (
-    <ul className="media-grid" ref={gridRef}>
-      {items.map((item) => (
-        <li key={item.id}>
-          <MediaCard
-            item={item}
-            onOpen={() => onOpen(item)}
-            onSelect={() => onSelect(item.id)}
-            selected={selectedItemId === item.id}
-          />
-        </li>
-      ))}
-    </ul>
+    <>
+      <ul className="media-grid" ref={gridRef}>
+        {items.map((item) => (
+          <li key={item.id}>
+            <MediaCard
+              item={item}
+              onOpen={onOpen}
+              onSelect={onSelect}
+              selected={selectedItemId === item.id}
+            />
+          </li>
+        ))}
+      </ul>
+      {hasMore ? (
+        <button
+          className="secondary-button load-more-button"
+          disabled={loadingMore}
+          onClick={onLoadMore}
+          type="button"
+        >
+          {loadingMore ? <LoaderCircle className="spin" size={16} /> : null}
+          Load more
+        </button>
+      ) : null}
+    </>
   );
-}
+});
 
-function MediaCard({
+const MediaCard = memo(function MediaCard({
   item,
   onOpen,
   onSelect,
   selected,
 }: {
   item: MediaSummary;
-  onOpen: () => void;
-  onSelect: () => void;
+  onOpen: (item: MediaSummary) => void;
+  onSelect: (id: string) => void;
   selected: boolean;
 }) {
   const thumbnail = thumbnailSource(item.thumbnailUrl);
@@ -1026,8 +1101,8 @@ function MediaCard({
       aria-pressed={selected}
       className={`media-card ${selected ? "selected" : ""}`}
       data-media-id={item.id}
-      onClick={onSelect}
-      onDoubleClick={onOpen}
+      onClick={() => onSelect(item.id)}
+      onDoubleClick={() => onOpen(item)}
       tabIndex={selected ? 0 : -1}
       type="button"
     >
@@ -1058,7 +1133,7 @@ function MediaCard({
       </span>
     </button>
   );
-}
+});
 
 function MediaStatusBadge({ item }: { item: MediaSummary }) {
   if (item.availability !== "available") {
@@ -1227,7 +1302,13 @@ function SettingsDialog({
   });
   const changeDimensions = useMutation({
     mutationFn: () => api.setEmbeddingDimensions(selectedDimensions),
-    onSuccess: () => queryClient.invalidateQueries(),
+    onSuccess: () =>
+      invalidateQueryKeys(queryClient, [
+        "status",
+        "embedding-batches",
+        "media",
+        "search",
+      ]),
   });
   const usage = useQuery({
     queryKey: ["api-usage"],
@@ -1746,24 +1827,26 @@ function ErrorBanner({ error }: { error: unknown }) {
 function loadLibraryMedia(
   showMissing: boolean,
   sourceId: string | undefined,
-  mediaType: MediaType | undefined
+  mediaType: MediaType | undefined,
+  offset: number,
+  limit: number
 ) {
   if (showMissing) {
-    return api.missingMedia(sourceId, mediaType);
+    return api.missingMedia(sourceId, mediaType, offset, limit);
   }
-  return api.media(sourceId, mediaType);
+  return api.media(sourceId, mediaType, offset, limit);
 }
 
 function resolveVisibleItems(
   showMissing: boolean,
   query: string,
   search: SearchResponse | undefined,
-  media: Page<MediaSummary> | undefined
+  media: { pages: Page<MediaSummary>[] } | undefined
 ) {
   if (query && !showMissing) {
     return search?.results.map((result) => result.item) ?? [];
   }
-  return media?.items ?? [];
+  return media?.pages.flatMap((page) => page.items) ?? [];
 }
 
 function resolveContentHeader(
@@ -1840,7 +1923,7 @@ function embeddingTransformLabel(
     case "original":
       return "Original file";
     case "still_image_transcode":
-      return "JPEG derivative";
+      return "Optimized image derivative";
     case "animation_transcode":
       return "MP4 animation derivative";
     case "video_transcode":
@@ -1848,9 +1931,9 @@ function embeddingTransformLabel(
     case "video_clip":
       return "MP4 video clip";
     case "audio_transcode":
-      return "MP3 audio derivative";
+      return "AAC audio derivative";
     case "audio_clip":
-      return "MP3 audio segment";
+      return "AAC audio segment";
     default:
       return "Not prepared";
   }

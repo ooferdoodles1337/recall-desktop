@@ -326,9 +326,38 @@ describe("Recall workspace", () => {
     });
 
     expect(
-      await screen.findByRole("button", { name: RIVER_FILE })
+      await screen.findByRole("button", { name: RIVER_FILE }, { timeout: 2000 })
     ).toBeVisible();
     expect(mocks.media).toHaveBeenCalledTimes(2);
+  });
+  it("loads library media in pages", async () => {
+    mocks.media.mockImplementation(
+      (
+        _sourceId: string | undefined,
+        _mediaType: string | undefined,
+        offset = 0,
+        limit = 100
+      ) =>
+        Promise.resolve({
+          items: offset === 0 ? [item] : [secondItem],
+          limit,
+          offset,
+          total: 2,
+        })
+    );
+    render(<HomePage />, { wrapper: wrapper() });
+
+    expect(await screen.findByText("river.jpg")).toBeVisible();
+    expect(screen.queryByText("forest.jpg")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("forest.jpg")).toBeVisible();
+    expect(mocks.media).toHaveBeenNthCalledWith(
+      2,
+      undefined,
+      undefined,
+      1,
+      100
+    );
   });
 
   it("keeps externally deleted items in the Missing collection", async () => {
