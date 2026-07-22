@@ -300,6 +300,7 @@ impl CatalogRepository {
         source_id: Uuid,
         scan_generation: i64,
         candidates: &[&DiscoveredMedia],
+        strategy_version: u32,
     ) -> Result<HashSet<PathBuf>> {
         if candidates.is_empty() {
             return Ok(HashSet::new());
@@ -372,14 +373,15 @@ impl CatalogRepository {
                             ON content.embedding_row_id = embeddings.row_id
                      LEFT JOIN metadata_vectors metadata
                             ON metadata.embedding_row_id = embeddings.row_id
-                     WHERE media.source_id = ?6
+                     WHERE media.source_id = ?7
+                       AND units.strategy_version = ?4
                        AND media.index_status = 'ready'
                        AND media.source_format != 'unknown'
                      GROUP BY media.row_id
                  )
                  UPDATE media_items
                     SET availability = 'available', missing_since = NULL,
-                        last_seen_generation = ?4, updated_at = ?5
+                        last_seen_generation = ?5, updated_at = ?6
                   WHERE row_id IN (
                       SELECT state.media_row_id
                         FROM vector_state state
@@ -395,6 +397,7 @@ impl CatalogRepository {
                         MODEL_ID,
                         dimensions,
                         PROMPT_VERSION,
+                        strategy_version,
                         scan_generation,
                         now,
                         source_id.to_string(),
@@ -404,6 +407,42 @@ impl CatalogRepository {
                 .collect::<rusqlite::Result<HashSet<_>>>()?;
             rows
         };
+        let invalidated = transaction.execute(
+            "UPDATE media_items
+                SET index_status = 'pending', index_error = NULL, updated_at = ?3
+              WHERE source_id = ?1 AND index_status = 'ready'
+                AND relative_path IN (SELECT relative_path FROM scan_unchanged_candidates)
+                AND NOT EXISTS (
+                    SELECT 1 FROM embedding_units units
+                     WHERE units.media_row_id = media_items.row_id
+                       AND units.strategy_version = ?2
+                )",
+            params![source_id.to_string(), strategy_version, now],
+        )?;
+        let removed_units = transaction.execute(
+            "DELETE FROM embedding_units
+              WHERE strategy_version != ?2
+                AND media_row_id IN (
+                    SELECT media.row_id FROM media_items media
+                    JOIN scan_unchanged_candidates candidate
+                      ON candidate.relative_path = media.relative_path
+                   WHERE media.source_id = ?1
+                )",
+            params![source_id.to_string(), strategy_version],
+        )?;
+        if removed_units > 0 {
+            transaction.execute(
+                "UPDATE vector_index_state SET dirty = 1, updated_at = ?1",
+                [&now],
+            )?;
+        }
+        tracing::info!(
+            source_id = %source_id,
+            strategy_version,
+            invalidated,
+            removed_units,
+            "superseded embedding strategies reconciled"
+        );
         transaction.commit()?;
         Ok(skipped)
     }
@@ -2573,7 +2612,7 @@ mod tests {
         let mut unchanged = candidate(modified_at, "hash-a");
         unchanged.fingerprint_unchanged = true;
         let skipped = repository
-            .mark_unchanged_ready_for_scan(source.id, second_generation, &[&unchanged])
+            .mark_unchanged_ready_for_scan(source.id, second_generation, &[&unchanged], 1)
             .unwrap();
 
         assert_eq!(skipped, HashSet::from([PathBuf::from("photo.jpg")]));
@@ -2584,6 +2623,20 @@ mod tests {
         let reconciled = repository.get_media(item.id).unwrap();
         assert_eq!(reconciled.index_status, IndexStatus::Ready);
         assert_eq!(reconciled.availability, MediaAvailability::Available);
+
+        let third_generation = repository.begin_source_scan(source.id).unwrap();
+        let outdated = repository
+            .mark_unchanged_ready_for_scan(source.id, third_generation, &[&unchanged], 2)
+            .unwrap();
+        assert!(outdated.is_empty());
+        assert_eq!(
+            repository.get_media(item.id).unwrap().index_status,
+            IndexStatus::Pending
+        );
+        assert_eq!(
+            repository.embedding_presence(item.row_id).unwrap(),
+            (false, false)
+        );
     }
 
     #[test]
@@ -2618,11 +2671,11 @@ mod tests {
         let mut mismatched = candidate(modified_at, "different-hash");
         mismatched.fingerprint_unchanged = true;
         assert!(repository
-            .mark_unchanged_ready_for_scan(source.id, second_generation, &[&incomplete])
+            .mark_unchanged_ready_for_scan(source.id, second_generation, &[&incomplete], 1)
             .unwrap()
             .is_empty());
         assert!(repository
-            .mark_unchanged_ready_for_scan(source.id, second_generation, &[&mismatched])
+            .mark_unchanged_ready_for_scan(source.id, second_generation, &[&mismatched], 1)
             .unwrap()
             .is_empty());
 

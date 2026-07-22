@@ -84,7 +84,13 @@ const MAX_VIDEO_EMBEDDING_SECONDS: f64 = 120.0;
 const VIDEO_EMBEDDING_STRIDE_SECONDS: f64 = 115.0;
 const MAX_AUDIO_EMBEDDING_SECONDS: f64 = 180.0;
 const AUDIO_EMBEDDING_STRIDE_SECONDS: f64 = 175.0;
-pub const EMBEDDING_STRATEGY_VERSION: u32 = 1;
+const MAX_ORIGINAL_IMAGE_EMBEDDING_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ORIGINAL_VIDEO_EMBEDDING_BYTES: u64 = 18 * 1024 * 1024;
+const MAX_ORIGINAL_AUDIO_EMBEDDING_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_STILL_EMBEDDING_DIMENSION: u32 = 1_536;
+const STILL_EMBEDDING_JPEG_QUALITY: u8 = 86;
+const VIDEO_EMBEDDING_BIT_RATE: &str = "1M";
+pub const EMBEDDING_STRATEGY_VERSION: u32 = 2;
 const MAX_ANIMATION_FRAMES_TO_INSPECT: usize = 10_000;
 
 pub struct Discovery {
@@ -253,10 +259,7 @@ fn analyze_image(
     let original_mime = mime_guess::from_path(path)
         .first_or_octet_stream()
         .to_string();
-    let browser_and_gemini_native = matches!(
-        original_mime.as_str(),
-        "image/jpeg" | "image/png" | "image/webp"
-    );
+    let original_size = std::fs::metadata(path)?.len();
     let (embedding_path, embedding_mime_type, embedding_transform, cleanup_embedding_path) =
         if visual_kind == VisualKind::Animation {
             let ffmpeg_path = ffmpeg_path.ok_or_else(|| {
@@ -280,7 +283,9 @@ fn analyze_image(
                 EmbeddingTransform::AnimationTranscode,
                 true,
             )
-        } else if browser_and_gemini_native {
+        } else if matches!(original_mime.as_str(), "image/jpeg" | "image/png")
+            && original_size <= MAX_ORIGINAL_IMAGE_EMBEDDING_BYTES
+        {
             (
                 path.to_path_buf(),
                 original_mime,
@@ -288,9 +293,9 @@ fn analyze_image(
                 false,
             )
         } else {
-            let generated = if let Some(preview) = preview_path.clone() {
-                preview
-            } else {
+            if preview_path.is_none()
+                && !matches!(original_mime.as_str(), "image/jpeg" | "image/png")
+            {
                 let preview = thumbnail_directory.join(format!("{id}.preview.jpg"));
                 let temporary = thumbnail_directory.join(format!("{id}.preview.tmp.jpg"));
                 let mut full_preview = image.clone();
@@ -300,13 +305,16 @@ fn analyze_image(
                 write_jpeg(&temporary, &full_preview, 90)?;
                 replace_file(&temporary, &preview)?;
                 preview_path = Some(preview.clone());
-                preview
-            };
+            }
+            let preserve_png = source_format == "png"
+                && (image.color().has_alpha() || image_is_graphic_like(&image));
+            let (generated, mime_type) =
+                prepare_still_embedding_derivative(&image, thumbnail_directory, id, preserve_png)?;
             (
                 generated,
-                "image/jpeg".to_string(),
+                mime_type,
                 EmbeddingTransform::StillImageTranscode,
-                false,
+                true,
             )
         };
     let embedding_duration_seconds = if visual_kind == VisualKind::Animation {
@@ -409,6 +417,7 @@ fn analyze_video(
     replace_file(&temporary_thumbnail, &thumbnail_path)?;
 
     let is_native = matches!(source_format, "mp4" | "m4v" | "mov");
+    let original_size = std::fs::metadata(path)?.len();
     let duration = metadata.duration_seconds;
     let visual_windows = temporal_windows(
         duration,
@@ -419,6 +428,7 @@ fn analyze_video(
     if is_native
         && visual_windows.len() == 1
         && duration.is_some_and(|value| value <= MAX_VIDEO_EMBEDDING_SECONDS)
+        && original_size <= MAX_ORIGINAL_VIDEO_EMBEDDING_BYTES
     {
         embedding_inputs.push(MediaEmbeddingInput {
             path: path.to_path_buf(),
@@ -439,6 +449,8 @@ fn analyze_video(
             cleanup: false,
         });
     } else {
+        let whole_file = visual_windows.len() == 1
+            && duration.is_some_and(|value| value <= MAX_VIDEO_EMBEDDING_SECONDS);
         for (ordinal, (start, end)) in visual_windows.iter().copied().enumerate() {
             let clip = thumbnail_directory.join(format!("{id}.visual.{ordinal:04}.mp4"));
             let temporary = thumbnail_directory.join(format!("{id}.visual.{ordinal:04}.tmp.mp4"));
@@ -457,24 +469,28 @@ fn analyze_video(
                 representation: "visual",
                 source_role: "original",
                 modality: "video",
-                scope: "temporal",
+                scope: if whole_file { "whole_file" } else { "temporal" },
                 ordinal: ordinal as u32,
-                start_ms: Some((start * 1000.0).round() as u64),
-                end_ms: Some((end * 1000.0).round() as u64),
-                transform: EmbeddingTransform::VideoClip,
+                start_ms: (!whole_file).then_some((start * 1000.0).round() as u64),
+                end_ms: (!whole_file).then_some((end * 1000.0).round() as u64),
+                transform: if whole_file {
+                    EmbeddingTransform::VideoTranscode
+                } else {
+                    EmbeddingTransform::VideoClip
+                },
                 cleanup: true,
             });
         }
     }
     if probe.has_audio {
-        for (ordinal, (start, end)) in temporal_windows(
+        let audio_windows = temporal_windows(
             duration,
             MAX_AUDIO_EMBEDDING_SECONDS,
             AUDIO_EMBEDDING_STRIDE_SECONDS,
-        )
-        .into_iter()
-        .enumerate()
-        {
+        );
+        let whole_audio = audio_windows.len() == 1
+            && duration.is_some_and(|value| value <= MAX_AUDIO_EMBEDDING_SECONDS);
+        for (ordinal, (start, end)) in audio_windows.into_iter().enumerate() {
             let clip = thumbnail_directory.join(format!("{id}.audio.{ordinal:04}.m4a"));
             let temporary = thumbnail_directory.join(format!("{id}.audio.{ordinal:04}.tmp.m4a"));
             transcode_audio_segment(
@@ -492,11 +508,19 @@ fn analyze_video(
                 representation: "audio",
                 source_role: "extracted_video_audio",
                 modality: "audio",
-                scope: "temporal",
+                scope: if whole_audio {
+                    "whole_file"
+                } else {
+                    "temporal"
+                },
                 ordinal: ordinal as u32,
-                start_ms: Some((start * 1000.0).round() as u64),
-                end_ms: Some((end * 1000.0).round() as u64),
-                transform: EmbeddingTransform::AudioClip,
+                start_ms: (!whole_audio).then_some((start * 1000.0).round() as u64),
+                end_ms: (!whole_audio).then_some((end * 1000.0).round() as u64),
+                transform: if whole_audio {
+                    EmbeddingTransform::AudioTranscode
+                } else {
+                    EmbeddingTransform::AudioClip
+                },
                 cleanup: true,
             });
         }
@@ -584,21 +608,23 @@ fn analyze_audio(
     } else {
         None
     };
-    let native = matches!(source_format, "mp3" | "wav");
+    let original_size = std::fs::metadata(path)?.len();
+    let use_original = matches!(source_format, "mp3" | "m4a")
+        && original_size <= MAX_ORIGINAL_AUDIO_EMBEDDING_BYTES;
     let windows = temporal_windows(
         duration,
         MAX_AUDIO_EMBEDDING_SECONDS,
         AUDIO_EMBEDDING_STRIDE_SECONDS,
     );
     let mut inputs = Vec::new();
-    if native
+    if use_original
         && windows.len() == 1
         && duration.is_some_and(|value| value <= MAX_AUDIO_EMBEDDING_SECONDS)
     {
         inputs.push(MediaEmbeddingInput {
             path: path.to_path_buf(),
-            mime_type: if source_format == "wav" {
-                "audio/wav"
+            mime_type: if source_format == "m4a" {
+                "audio/mp4"
             } else {
                 "audio/mpeg"
             }
@@ -614,6 +640,8 @@ fn analyze_audio(
             cleanup: false,
         });
     } else {
+        let whole_file = windows.len() == 1
+            && duration.is_some_and(|value| value <= MAX_AUDIO_EMBEDDING_SECONDS);
         for (ordinal, (start, end)) in windows.into_iter().enumerate() {
             let clip = thumbnail_directory.join(format!("{id}.audio.{ordinal:04}.m4a"));
             let temporary = thumbnail_directory.join(format!("{id}.audio.{ordinal:04}.tmp.m4a"));
@@ -632,11 +660,15 @@ fn analyze_audio(
                 representation: "audio",
                 source_role: "original",
                 modality: "audio",
-                scope: "temporal",
+                scope: if whole_file { "whole_file" } else { "temporal" },
                 ordinal: ordinal as u32,
-                start_ms: Some((start * 1000.0).round() as u64),
-                end_ms: Some((end * 1000.0).round() as u64),
-                transform: EmbeddingTransform::AudioClip,
+                start_ms: (!whole_file).then_some((start * 1000.0).round() as u64),
+                end_ms: (!whole_file).then_some((end * 1000.0).round() as u64),
+                transform: if whole_file {
+                    EmbeddingTransform::AudioTranscode
+                } else {
+                    EmbeddingTransform::AudioClip
+                },
                 cleanup: true,
             });
         }
@@ -727,8 +759,12 @@ fn transcode_video_segment(
             "scale=-2:min(720\\,ih),pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p".as_ref(),
             "-c:v".as_ref(),
             "mpeg4".as_ref(),
-            "-q:v".as_ref(),
-            "5".as_ref(),
+            "-b:v".as_ref(),
+            std::ffi::OsStr::new(VIDEO_EMBEDDING_BIT_RATE),
+            "-maxrate".as_ref(),
+            "1200k".as_ref(),
+            "-bufsize".as_ref(),
+            "2M".as_ref(),
             "-movflags".as_ref(),
             "+faststart".as_ref(),
             "-y".as_ref(),
@@ -790,6 +826,77 @@ fn write_jpeg(path: &Path, image: &DynamicImage, quality: u8) -> Result<()> {
         .map_err(|error| RecallError::Thumbnail(error.to_string()))?;
     output.sync_all()?;
     Ok(())
+}
+
+fn write_png(path: &Path, image: &DynamicImage) -> Result<()> {
+    image
+        .save_with_format(path, image::ImageFormat::Png)
+        .map_err(|error| RecallError::Thumbnail(error.to_string()))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    Ok(())
+}
+
+fn image_is_graphic_like(image: &DynamicImage) -> bool {
+    let sample = image.thumbnail(128, 128).to_rgb8();
+    let mut colors = std::collections::HashSet::new();
+    for pixel in sample.pixels() {
+        let [red, green, blue] = pixel.0;
+        let key = (u16::from(red >> 4) << 8) | (u16::from(green >> 4) << 4) | u16::from(blue >> 4);
+        colors.insert(key);
+        if colors.len() > 384 {
+            return false;
+        }
+    }
+    true
+}
+
+fn prepare_still_embedding_derivative(
+    image: &DynamicImage,
+    directory: &Path,
+    id: uuid::Uuid,
+    preserve_png: bool,
+) -> Result<(PathBuf, String)> {
+    let (path, temporary, mime_type) = if preserve_png {
+        (
+            directory.join(format!("{id}.embedding.png")),
+            directory.join(format!("{id}.embedding.tmp.png")),
+            "image/png",
+        )
+    } else {
+        (
+            directory.join(format!("{id}.embedding.jpg")),
+            directory.join(format!("{id}.embedding.tmp.jpg")),
+            "image/jpeg",
+        )
+    };
+
+    let dimensions = [MAX_STILL_EMBEDDING_DIMENSION, 1_280, 1_024, 768];
+    let jpeg_qualities = [STILL_EMBEDDING_JPEG_QUALITY, 78, 82, 80];
+    for (index, dimension) in dimensions.into_iter().enumerate() {
+        let derivative = image.thumbnail(dimension, dimension);
+        if preserve_png {
+            write_png(&temporary, &derivative)?;
+        } else {
+            write_jpeg(&temporary, &derivative, jpeg_qualities[index])?;
+        }
+        if std::fs::metadata(&temporary)?.len() <= MAX_ORIGINAL_IMAGE_EMBEDDING_BYTES
+            || index + 1 == dimensions.len()
+        {
+            break;
+        }
+    }
+    replace_file(&temporary, &path)?;
+    let derivative_size = std::fs::metadata(&path)?.len();
+    tracing::info!(
+        derivative_size_bytes = derivative_size,
+        derivative_mime_type = mime_type,
+        max_dimension = MAX_STILL_EMBEDDING_DIMENSION,
+        "still-image embedding derivative prepared"
+    );
+    Ok((path, mime_type.to_string()))
 }
 
 fn animation_metrics(
@@ -927,8 +1034,12 @@ fn transcode_to_mp4(
         "scale=-2:min(720\\,ih),pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p".as_ref(),
         "-c:v".as_ref(),
         "mpeg4".as_ref(),
-        "-q:v".as_ref(),
-        "5".as_ref(),
+        "-b:v".as_ref(),
+        std::ffi::OsStr::new(VIDEO_EMBEDDING_BIT_RATE),
+        "-maxrate".as_ref(),
+        "1200k".as_ref(),
+        "-bufsize".as_ref(),
+        "2M".as_ref(),
         "-movflags".as_ref(),
         "+faststart".as_ref(),
         "-y".as_ref(),
@@ -1743,6 +1854,70 @@ mod tests {
         assert_eq!((analysis.width, analysis.height), (Some(900), Some(450)));
         assert_eq!(analysis.visual_kind, VisualKind::Still);
         assert_eq!(analysis.frame_count, Some(1));
+        assert_eq!(analysis.embedding_transform, EmbeddingTransform::Original);
+        assert!(!analysis.embedding_inputs[0].cleanup);
+    }
+
+    #[test]
+    fn oversized_still_uses_a_bounded_temporary_embedding_derivative() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("oversized.jpg");
+        let image = DynamicImage::ImageRgb8(image::RgbImage::from_fn(2_400, 1_600, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
+        }));
+        write_jpeg(&input, &image, 96).unwrap();
+        if std::fs::metadata(&input).unwrap().len() <= MAX_ORIGINAL_IMAGE_EMBEDDING_BYTES {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&input)
+                .unwrap()
+                .set_len(MAX_ORIGINAL_IMAGE_EMBEDDING_BYTES + 1)
+                .unwrap();
+        }
+
+        let analysis = analyze_image(
+            &input,
+            "jpg",
+            &directory.path().join("thumbs"),
+            uuid::Uuid::nil(),
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("analyzed oversized image");
+        let derivative = &analysis.embedding_inputs[0];
+        assert_eq!(
+            analysis.embedding_transform,
+            EmbeddingTransform::StillImageTranscode
+        );
+        assert_eq!(derivative.mime_type, "image/jpeg");
+        assert_ne!(derivative.path, input);
+        assert!(derivative.cleanup);
+        assert!(
+            std::fs::metadata(&derivative.path).unwrap().len()
+                <= MAX_ORIGINAL_IMAGE_EMBEDDING_BYTES
+        );
+        let prepared = image::open(&derivative.path).unwrap();
+        assert!(prepared.width() <= MAX_STILL_EMBEDDING_DIMENSION);
+        assert!(prepared.height() <= MAX_STILL_EMBEDDING_DIMENSION);
+    }
+
+    #[test]
+    fn transparent_and_graphic_images_keep_png_derivatives() {
+        let directory = tempfile::tempdir().unwrap();
+        let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            2_000,
+            1_000,
+            image::Rgba([12, 34, 56, 128]),
+        ));
+        let (path, mime_type) =
+            prepare_still_embedding_derivative(&image, directory.path(), uuid::Uuid::nil(), true)
+                .unwrap();
+        assert_eq!(mime_type, "image/png");
+        assert_eq!(
+            path.extension().and_then(|value| value.to_str()),
+            Some("png")
+        );
+        assert!(path.is_file());
     }
 
     #[test]
@@ -1790,15 +1965,45 @@ mod tests {
         assert!(analysis.embedding_inputs.iter().any(|input| {
             input.mime_type == "video/mp4"
                 && input.path.extension().and_then(|value| value.to_str()) == Some("mp4")
+                && input.transform == EmbeddingTransform::VideoTranscode
+                && input.scope == "whole_file"
         }));
         assert!(analysis.embedding_inputs.iter().any(|input| {
             input.mime_type == "audio/mp4"
                 && input.path.extension().and_then(|value| value.to_str()) == Some("m4a")
+                && input.transform == EmbeddingTransform::AudioTranscode
+                && input.scope == "whole_file"
         }));
         assert!(analysis
             .embedding_inputs
             .iter()
             .all(|input| input.path.is_file()));
+
+        let efficient_audio_path = analysis
+            .embedding_inputs
+            .iter()
+            .find(|input| input.modality == "audio")
+            .unwrap()
+            .path
+            .clone();
+        let efficient_audio = analyze_audio(
+            &efficient_audio_path,
+            "m4a",
+            &directory.path().join("efficient-audio-thumbs"),
+            uuid::Uuid::new_v4(),
+            &ffmpeg,
+            &CancellationToken::new(),
+        )
+        .expect("kept efficient M4A original");
+        assert_eq!(
+            efficient_audio.embedding_transform,
+            EmbeddingTransform::Original
+        );
+        assert_eq!(
+            efficient_audio.embedding_inputs[0].path,
+            efficient_audio_path
+        );
+        assert!(!efficient_audio.embedding_inputs[0].cleanup);
 
         let audio_input = directory.path().join("fixture.flac");
         run_ffmpeg(
@@ -1832,7 +2037,58 @@ mod tests {
             input.mime_type == "audio/mp4"
                 && input.path.extension().and_then(|value| value.to_str()) == Some("m4a")
                 && input.path.is_file()
+                && input.transform == EmbeddingTransform::AudioTranscode
+                && input.cleanup
         }));
+
+        let native_input = directory.path().join("oversized.mp4");
+        run_ffmpeg(
+            &ffmpeg,
+            &[
+                "-hide_banner".as_ref(),
+                "-loglevel".as_ref(),
+                "error".as_ref(),
+                "-i".as_ref(),
+                input.as_os_str(),
+                "-map".as_ref(),
+                "0:v:0".as_ref(),
+                "-an".as_ref(),
+                "-c:v".as_ref(),
+                "mpeg4".as_ref(),
+                "-movflags".as_ref(),
+                "+faststart".as_ref(),
+                "-y".as_ref(),
+                native_input.as_os_str(),
+            ],
+            &CancellationToken::new(),
+        )
+        .expect("created native video fixture");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&native_input)
+            .unwrap()
+            .set_len(MAX_ORIGINAL_VIDEO_EMBEDDING_BYTES + 1)
+            .unwrap();
+        let native = analyze_video(
+            &native_input,
+            "mp4",
+            &directory.path().join("native-thumbs"),
+            uuid::Uuid::new_v4(),
+            &ffmpeg,
+            &CancellationToken::new(),
+        )
+        .expect("normalized oversized native video");
+        let visual = native
+            .embedding_inputs
+            .iter()
+            .find(|input| input.modality == "video")
+            .unwrap();
+        assert_eq!(visual.transform, EmbeddingTransform::VideoTranscode);
+        assert_ne!(visual.path, native_input);
+        assert!(visual.cleanup);
+        assert!(
+            std::fs::metadata(&visual.path).unwrap().len() <= MAX_ORIGINAL_VIDEO_EMBEDDING_BYTES
+        );
     }
 
     #[test]

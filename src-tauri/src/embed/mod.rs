@@ -143,38 +143,43 @@ async fn run_media_batcher(
                 Ok(None) | Err(_) => break,
             }
         }
-        let requests = jobs
-            .iter()
-            .map(|job| job.request.clone())
-            .collect::<Vec<_>>();
-        let batch_size = requests.len();
-        let started = std::time::Instant::now();
-        match provider.embed_media_batch(&requests).await {
-            Ok(embeddings) if embeddings.len() == jobs.len() => {
-                for (job, embedding) in jobs.into_iter().zip(embeddings) {
-                    let _ = job.response.send(Ok(embedding));
-                }
-                tracing::info!(
-                    batch_size,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "image embedding micro-batch completed"
-                );
+        let provider = provider.clone();
+        tokio::spawn(async move { complete_media_batch(provider, jobs).await });
+    }
+}
+
+async fn complete_media_batch(provider: Arc<dyn EmbeddingProvider>, jobs: Vec<MediaBatchJob>) {
+    let requests = jobs
+        .iter()
+        .map(|job| job.request.clone())
+        .collect::<Vec<_>>();
+    let batch_size = requests.len();
+    let started = std::time::Instant::now();
+    match provider.embed_media_batch(&requests).await {
+        Ok(embeddings) if embeddings.len() == jobs.len() => {
+            for (job, embedding) in jobs.into_iter().zip(embeddings) {
+                let _ = job.response.send(Ok(embedding));
             }
-            Ok(embeddings) => {
-                let message = format!(
-                    "image embedding batch returned {} results for {batch_size} requests",
-                    embeddings.len()
-                );
-                for job in jobs {
-                    let _ = job
-                        .response
-                        .send(Err(RecallError::Embedding(message.clone())));
-                }
+            tracing::info!(
+                batch_size,
+                elapsed_ms = started.elapsed().as_millis(),
+                "image embedding micro-batch completed"
+            );
+        }
+        Ok(embeddings) => {
+            let message = format!(
+                "image embedding batch returned {} results for {batch_size} requests",
+                embeddings.len()
+            );
+            for job in jobs {
+                let _ = job
+                    .response
+                    .send(Err(RecallError::Embedding(message.clone())));
             }
-            Err(error) => {
-                for job in jobs {
-                    let _ = job.response.send(Err(fanout_embedding_error(&error)));
-                }
+        }
+        Err(error) => {
+            for job in jobs {
+                let _ = job.response.send(Err(fanout_embedding_error(&error)));
             }
         }
     }
@@ -194,50 +199,56 @@ async fn run_metadata_batcher(
                 Ok(None) | Err(_) => break,
             }
         }
+        let provider = provider.clone();
+        tokio::spawn(async move { complete_metadata_batch(provider, jobs).await });
+    }
+}
 
-        let requests = jobs
-            .iter()
-            .map(|job| job.request.clone())
-            .collect::<Vec<_>>();
-        let batch_size = requests.len();
-        let started = std::time::Instant::now();
-        match provider.embed_metadata_batch(&requests).await {
-            Ok(embeddings) if embeddings.len() == jobs.len() => {
-                for (job, embedding) in jobs.into_iter().zip(embeddings) {
-                    let _ = job.response.send(Ok(embedding));
-                }
-                tracing::info!(
-                    batch_size,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "metadata embedding micro-batch completed"
-                );
+async fn complete_metadata_batch(
+    provider: Arc<dyn EmbeddingProvider>,
+    jobs: Vec<MetadataBatchJob>,
+) {
+    let requests = jobs
+        .iter()
+        .map(|job| job.request.clone())
+        .collect::<Vec<_>>();
+    let batch_size = requests.len();
+    let started = std::time::Instant::now();
+    match provider.embed_metadata_batch(&requests).await {
+        Ok(embeddings) if embeddings.len() == jobs.len() => {
+            for (job, embedding) in jobs.into_iter().zip(embeddings) {
+                let _ = job.response.send(Ok(embedding));
             }
-            Ok(embeddings) => {
-                let message = format!(
-                    "embedding batch returned {} results for {batch_size} requests",
-                    embeddings.len()
-                );
-                for job in jobs {
-                    let _ = job
-                        .response
-                        .send(Err(RecallError::Embedding(message.clone())));
-                }
+            tracing::info!(
+                batch_size,
+                elapsed_ms = started.elapsed().as_millis(),
+                "metadata embedding micro-batch completed"
+            );
+        }
+        Ok(embeddings) => {
+            let message = format!(
+                "embedding batch returned {} results for {batch_size} requests",
+                embeddings.len()
+            );
+            for job in jobs {
+                let _ = job
+                    .response
+                    .send(Err(RecallError::Embedding(message.clone())));
             }
-            Err(error) => {
-                tracing::warn!(
-                    batch_size,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    error = %error,
-                    "metadata embedding micro-batch failed"
-                );
-                for job in jobs {
-                    let _ = job.response.send(Err(fanout_embedding_error(&error)));
-                }
+        }
+        Err(error) => {
+            tracing::warn!(
+                batch_size,
+                elapsed_ms = started.elapsed().as_millis(),
+                error = %error,
+                "metadata embedding micro-batch failed"
+            );
+            for job in jobs {
+                let _ = job.response.send(Err(fanout_embedding_error(&error)));
             }
         }
     }
 }
-
 fn fanout_embedding_error(error: &RecallError) -> RecallError {
     match error {
         RecallError::Authentication(message) => RecallError::Authentication(message.clone()),
@@ -1048,14 +1059,17 @@ impl GeminiEmbeddingProvider {
             );
             return Err(provider_error(status, &message));
         }
+        let transfer_ms = transfer_started.elapsed().as_millis();
         let mut uploaded = response.json::<UploadedFileEnvelope>().await?.file;
+        let activation_started = std::time::Instant::now();
         for poll in 0..30 {
             match uploaded.state.as_deref() {
                 None | Some("ACTIVE") => {
                     tracing::info!(
                         upload_id = %upload_id,
                         elapsed_ms = upload_started.elapsed().as_millis(),
-                        transfer_ms = transfer_started.elapsed().as_millis(),
+                        transfer_ms,
+                        activation_ms = activation_started.elapsed().as_millis(),
                         processing_polls = poll,
                         "Gemini file upload became active"
                     );
@@ -1830,6 +1844,79 @@ mod tests {
         assert_eq!(*direct.media_batch_sizes.lock().unwrap(), vec![4]);
     }
 
+    struct ConcurrentMediaBatchProvider {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl EmbeddingProvider for ConcurrentMediaBatchProvider {
+        async fn embed_query(&self, _query: &str) -> Result<Embedding> {
+            unreachable!()
+        }
+
+        async fn embed_metadata(&self, _title: &str, _document: &str) -> Result<Embedding> {
+            unreachable!()
+        }
+
+        async fn embed_media(
+            &self,
+            _path: &Path,
+            _mime_type: &str,
+            _title: &str,
+        ) -> Result<Embedding> {
+            unreachable!()
+        }
+
+        async fn embed_media_batch(
+            &self,
+            requests: &[MediaEmbeddingRequest],
+        ) -> Result<Vec<Embedding>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(requests
+                .iter()
+                .map(|_| Embedding {
+                    values: vec![0.0; DEFAULT_EMBEDDING_DIMENSIONS],
+                    model: MODEL_ID.into(),
+                    dimensions: DEFAULT_EMBEDDING_DIMENSIONS,
+                    prompt_version: PROMPT_VERSION,
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn full_image_micro_batches_are_dispatched_concurrently() {
+        let directory = tempfile::tempdir().unwrap();
+        let direct = Arc::new(ConcurrentMediaBatchProvider {
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+        });
+        let provider = Arc::new(BatchingEmbeddingProvider::new(direct.clone()));
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..(MAX_IMAGE_EMBED_BATCH_SIZE * 2) {
+            let path = directory.path().join(format!("image-{index}.png"));
+            image::RgbImage::new(8, 8).save(&path).unwrap();
+            let provider = provider.clone();
+            tasks.spawn(async move {
+                provider
+                    .embed_media(&path, "image/png", &format!("image {index}"))
+                    .await
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap().unwrap();
+        }
+
+        assert_eq!(direct.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(direct.peak.load(Ordering::SeqCst), 2);
+    }
     struct DelayedBatchProvider {
         delay: Duration,
         single_calls: AtomicUsize,

@@ -6,6 +6,7 @@ use std::{
 };
 
 use tauri::{AppHandle, Emitter};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -15,6 +16,7 @@ use crate::{
     config::{
         ASYNC_BATCH_INTERACTIVE_PREFIX, ASYNC_BATCH_MIN_ASSETS, ASYNC_JSONL_MIN_REQUESTS,
         ASYNC_METADATA_BATCH_REQUESTS, MAX_CONCURRENT_INDEX_ITEMS,
+        MAX_CONCURRENT_MEDIA_PREPARATIONS,
     },
     domain::{
         EmbeddingKind, EmbeddingTransform, IndexStatus, MediaItem, Operation, OperationStatus,
@@ -199,6 +201,7 @@ impl IndexingCoordinator {
             source.id,
             scan_generation,
             &unchanged_candidates,
+            media::EMBEDDING_STRATEGY_VERSION,
         )?;
         let skipped_count = skipped_paths.len();
         if skipped_count > 0 {
@@ -231,6 +234,7 @@ impl IndexingCoordinator {
         let mut workers = JoinSet::new();
         let mut operation_canceled = false;
         let mut deferred_metadata = Vec::new();
+        let preparation = Arc::new(Semaphore::new(MAX_CONCURRENT_MEDIA_PREPARATIONS));
 
         while !candidates_exhausted || !workers.is_empty() {
             while !candidates_exhausted
@@ -297,6 +301,7 @@ impl IndexingCoordinator {
                 let ffmpeg_path = self.ffmpeg_path.clone();
                 let worker_cancellation = cancellation.clone();
                 let defer_metadata = should_defer_metadata(candidate_count, candidate_index);
+                let preparation = preparation.clone();
                 workers.spawn(async move {
                     let result = if defer_metadata {
                         if item.index_status == IndexStatus::Partial && has_content && !has_metadata
@@ -311,6 +316,7 @@ impl IndexingCoordinator {
                                 &thumbnail_directory,
                                 ffmpeg_path.as_deref(),
                                 &worker_cancellation,
+                                preparation.as_ref(),
                             )
                             .await
                             {
@@ -343,6 +349,7 @@ impl IndexingCoordinator {
                             &thumbnail_directory,
                             ffmpeg_path.as_deref(),
                             &worker_cancellation,
+                            preparation.as_ref(),
                         )
                         .await
                         .map(|_| None)
@@ -478,6 +485,7 @@ async fn process_item(
     thumbnail_directory: &Path,
     ffmpeg_path: Option<&Path>,
     cancellation: &CancellationToken,
+    preparation: &Semaphore,
 ) -> Result<()> {
     let analyzed = process_item_content(
         catalog,
@@ -487,6 +495,7 @@ async fn process_item(
         thumbnail_directory,
         ffmpeg_path,
         cancellation,
+        preparation,
     )
     .await?;
     embed_item_metadata(catalog, provider, source, &analyzed, cancellation).await
@@ -501,10 +510,17 @@ async fn process_item_content(
     thumbnail_directory: &Path,
     ffmpeg_path: Option<&Path>,
     cancellation: &CancellationToken,
+    preparation: &Semaphore,
 ) -> Result<MediaItem> {
     if cancellation.is_cancelled() {
         return Err(RecallError::OperationCanceled);
     }
+    let preparation_permit = tokio::select! {
+        permit = preparation.acquire() => permit.map_err(|_| {
+            RecallError::Internal("media preparation limiter closed".into())
+        })?,
+        () = cancellation.cancelled() => return Err(RecallError::OperationCanceled),
+    };
     catalog.set_status(item.id, IndexStatus::Extracting, None)?;
     let analysis_started = Instant::now();
     let thumbnail_directory = thumbnail_directory.to_path_buf();
@@ -526,6 +542,7 @@ async fn process_item_content(
     })
     .await
     .map_err(|error| RecallError::Internal(format!("media analysis task failed: {error}")))??;
+    drop(preparation_permit);
     tracing::info!(
         media_id = %item.id,
         elapsed_ms = analysis_started.elapsed().as_millis(),
@@ -1092,6 +1109,7 @@ mod tests {
             &thumbnails,
             None,
             &cancellation,
+            &Semaphore::new(1),
         )
         .await;
         assert!(matches!(first, Err(RecallError::Embedding(_))));
@@ -1112,6 +1130,7 @@ mod tests {
             &thumbnails,
             None,
             &cancellation,
+            &Semaphore::new(1),
         )
         .await
         .unwrap();
@@ -1148,6 +1167,7 @@ mod tests {
             &thumbnails,
             None,
             &cancellation,
+            &Semaphore::new(1),
         )
         .await;
 
