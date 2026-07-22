@@ -1,7 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { type ReactNode, Suspense, useState } from "react";
 import { ErrorBoundary } from "react-error-boundary";
-import { TooltipProvider } from "@/components/ui/tooltip";
 import AppErrorPage from "@/features/errors/app-error";
 
 export default function AppProvider({ children }: { children: ReactNode }) {
@@ -19,7 +18,7 @@ export default function AppProvider({ children }: { children: ReactNode }) {
     <Suspense fallback={<div className="app-loading">Opening Recall…</div>}>
       <ErrorBoundary FallbackComponent={AppErrorPage}>
         <QueryClientProvider client={queryClient}>
-          <TooltipProvider>{children}</TooltipProvider>
+          {children}
         </QueryClientProvider>
       </ErrorBoundary>
     </Suspense>
