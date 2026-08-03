@@ -27,6 +27,9 @@ const ASSET_EMBEDDING_UNITS_MIGRATION: &str =
 const SOURCE_MONITORING_MIGRATION: &str = include_str!("../migrations/0009_source_monitoring.sql");
 const EMBEDDING_BATCHES_MIGRATION: &str = include_str!("../migrations/0010_embedding_batches.sql");
 const API_USAGE_MIGRATION: &str = include_str!("../migrations/0011_api_usage.sql");
+const CONTROLLED_SEMANTIC_CATALOG_MIGRATION: &str =
+    include_str!("../migrations/0012_controlled_semantic_catalog.sql");
+const FAILURE_LIFECYCLE_MIGRATION: &str = include_str!("../migrations/0013_failure_lifecycle.sql");
 static REGISTER_SQLITE_VEC: Once = Once::new();
 
 #[derive(Debug)]
@@ -368,6 +371,28 @@ impl Database {
                 [Utc::now().to_rfc3339()],
             )?;
             transaction.commit()?;
+            current = 11;
+        }
+
+        if current < 12 {
+            let transaction = connection.transaction()?;
+            transaction.execute_batch(CONTROLLED_SEMANTIC_CATALOG_MIGRATION)?;
+            transaction.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (12, ?1)",
+                [Utc::now().to_rfc3339()],
+            )?;
+            transaction.commit()?;
+            current = 12;
+        }
+
+        if current < 13 {
+            let transaction = connection.transaction()?;
+            transaction.execute_batch(FAILURE_LIFECYCLE_MIGRATION)?;
+            transaction.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (13, ?1)",
+                [Utc::now().to_rfc3339()],
+            )?;
+            transaction.commit()?;
         }
 
         let version: String =
@@ -379,10 +404,22 @@ impl Database {
     }
 
     fn mark_interrupted_operations(&self, connection: &Connection) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
         connection.execute(
             "UPDATE operations SET status = 'interrupted', finished_at = ?1, \
              error = 'Recall closed before this operation finished' WHERE status = 'running'",
-            [Utc::now().to_rfc3339()],
+            [&now],
+        )?;
+        connection.execute(
+            "UPDATE indexing_jobs SET status = 'queued', started_at = NULL,
+                    error = 'Recall closed before this job finished'
+             WHERE status = 'running'",
+            [],
+        )?;
+        connection.execute(
+            "UPDATE indexing_work_items SET status = 'queued', updated_at = ?1
+             WHERE status = 'active'",
+            [&now],
         )?;
         Ok(())
     }
@@ -567,7 +604,7 @@ mod tests {
                     row.get::<_, i64>(0)
                 })
                 .unwrap(),
-            11
+            13
         );
         assert!(!connection
             .query_row("SELECT vector_version()", [], |row| row.get::<_, String>(0))
@@ -658,7 +695,7 @@ mod tests {
                     row.get::<_, i64>(0)
                 })
                 .unwrap(),
-            11
+            13
         );
         let vector_schema: String = connection
             .query_row(

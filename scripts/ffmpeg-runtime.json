@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "windowsX64": {
+    "provider": "BtbN/FFmpeg-Builds",
+    "binary": {
+      "releaseTag": "autobuild-2026-06-30-13-34",
+      "assetName": "ffmpeg-n8.1.2-21-gce3c09c101-win64-lgpl-8.1.zip",
+      "rootDirectory": "ffmpeg-n8.1.2-21-gce3c09c101-win64-lgpl-8.1",
+      "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-06-30-13-34/ffmpeg-n8.1.2-21-gce3c09c101-win64-lgpl-8.1.zip",
+      "sha256": "3b9eceb438016b647e0755a51ce3a388cd4ed5679e2427cb83a01e1ae2cd0eba"
+    },
+    "buildRecipe": {
+      "repository": "https://github.com/BtbN/FFmpeg-Builds.git",
+      "ref": "autobuild-2026-06-30-13-34",
+      "commit": "7a83528ea3431e9eca982a712bc3a7cd0789d5d0",
+      "ffmpegRepository": "https://github.com/FFmpeg/FFmpeg.git",
+      "ffmpegCommit": "ce3c09c101c83add623774d414a9f9498caf5c25",
+      "target": "win64",
+      "variant": "lgpl",
+      "addins": ["8.1"]
+    },
+    "source": {
+      "assetName": "Recall-FFmpeg-SOURCE-n8.1.2-21-gce3c09c101-20260630.zip"
+    }
+  }
+}

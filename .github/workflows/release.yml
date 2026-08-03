@@ -7,9 +7,42 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v0.1.0
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
+  ffmpeg-source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache corresponding-source downloads
+        uses: actions/cache@v4
+        with:
+          path: .scratch/ffmpeg-source/FFmpeg-Builds/.cache/downloads
+          key: ffmpeg-source-${{ hashFiles('scripts/ffmpeg-runtime.json') }}
+
+      - name: Build corresponding-source archive
+        run: bash scripts/build-ffmpeg-source-bundle.sh
+
+      - name: Upload corresponding-source archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-corresponding-source
+          path: |
+            .scratch/ffmpeg-source/Recall-FFmpeg-SOURCE-*.zip
+            .scratch/ffmpeg-source/Recall-FFmpeg-SOURCE-*.zip.sha256
+          compression-level: 0
+          if-no-files-found: error
+
   build:
+    needs: ffmpeg-source
     permissions:
       contents: write
     strategy:
@@ -24,7 +57,7 @@ jobs:
             args: "--target x86_64-apple-darwin"
           # Windows x64
           - platform: windows-latest
-            args: ""
+            args: "--config src-tauri/tauri.package-windows.conf.json"
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -48,6 +81,33 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Cache verified Windows media runtime
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: .scratch/ffmpeg-runtime
+          key: ffmpeg-windows-${{ hashFiles('scripts/ffmpeg-runtime.json') }}
+
+      - name: Download FFmpeg corresponding source
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-corresponding-source
+          path: .scratch/ffmpeg-source-release
+
+      - name: Stage verified Windows media runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $manifest = Get-Content scripts/ffmpeg-runtime.json -Raw | ConvertFrom-Json
+          $sourceAsset = $manifest.windowsX64.source.assetName
+          $sourceArchive = Join-Path ".scratch/ffmpeg-source-release" $sourceAsset
+          $sourceUrl = "https://github.com/${{ github.repository }}/releases/download/$env:RELEASE_TAG/$sourceAsset"
+          ./scripts/package-windows-online.ps1 `
+            -SourceArchivePath $sourceArchive `
+            -SourceUrl $sourceUrl `
+            -StageOnly
+
       - name: Build and release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -62,9 +122,20 @@ jobs:
           # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "Recall ${{ github.ref_name }}"
+          tagName: ${{ env.RELEASE_TAG }}
+          releaseName: "Recall ${{ env.RELEASE_TAG }}"
           releaseBody: "See the assets below to download and install."
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Publish FFmpeg corresponding source
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $manifest = Get-Content scripts/ffmpeg-runtime.json -Raw | ConvertFrom-Json
+          $sourceAsset = $manifest.windowsX64.source.assetName
+          $sourceArchive = Join-Path ".scratch/ffmpeg-source-release" $sourceAsset
+          gh release upload "$env:RELEASE_TAG" $sourceArchive "$sourceArchive.sha256" --clobber

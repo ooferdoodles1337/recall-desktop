@@ -5,7 +5,15 @@ pub const PROMPT_VERSION: u32 = 1;
 // Keep enough assets in flight to fill provider micro-batches without allowing
 // CPU-heavy analysis and FFmpeg work to fan out beyond the measured sweet spot.
 pub const MAX_CONCURRENT_INDEX_ITEMS: usize = 16;
-pub const MAX_CONCURRENT_MEDIA_PREPARATIONS: usize = 4;
+pub const MAX_CONCURRENT_MEDIA_PREPARATIONS: usize = 8;
+
+pub fn media_preparation_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(MAX_CONCURRENT_MEDIA_PREPARATIONS)
+}
+
 // Four production-shaped image batches scaled cleanly in the live benchmark.
 // The extra global permit keeps latency-sensitive queries out of that budget.
 pub const MAX_CONCURRENT_REQUESTS: usize = 5;

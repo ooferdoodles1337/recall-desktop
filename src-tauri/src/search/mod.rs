@@ -16,6 +16,7 @@ pub struct SearchInput {
     pub query: String,
     pub media_type: Option<MediaType>,
     pub limit: Option<u32>,
+    pub group_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -180,6 +181,13 @@ async fn search_catalog(
             continue;
         };
         if input.media_type.is_some_and(|kind| item.media_type != kind) {
+            continue;
+        }
+        if input.group_id.is_some_and(|group_id| {
+            !catalog
+                .media_matches_group(item.id, group_id)
+                .unwrap_or(false)
+        }) {
             continue;
         }
         results.push(SearchResult {
@@ -431,6 +439,7 @@ mod tests {
                 query: "bright beach".into(),
                 media_type: None,
                 limit: Some(10),
+                group_id: None,
             },
         )
         .await

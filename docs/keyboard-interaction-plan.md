@@ -1,5 +1,10 @@
 # Keyboard interaction plan
 
+> Viewer-specific sections below are retained only as historical design context.
+> Recall has no internal media viewer: selection opens the side inspector,
+> double-click and `Enter` open the original in the OS default application,
+> `Shift+Enter` reveals it, and `Escape` clears selection.
+
 ## Product decisions
 
 - Shortcuts are active only while the Recall window is focused. A system-wide shortcut for showing Recall is a separate feature.
@@ -9,7 +14,7 @@
 - Cadence never delays keys that have an unambiguous command meaning. Arrows, `Enter`, `Escape`, `Home`, `End`, `PageUp`, `PageDown`, function keys, and modified shortcuts respond immediately.
 - A search is submitted explicitly with `Enter`. Typing only edits the draft because every submitted semantic query can involve a remote embedding request.
 - `Mod+C` copies the selected original as a native file clipboard item, not merely as path text. It should be possible to paste the result into Explorer, Finder, an upload field, or another application that accepts files.
-- Result cards use file-browser interaction: single click selects, double-click previews, and `Enter` previews. This replaces the current behavior where a single click immediately opens the viewer.
+- Result cards use file-browser interaction: single click selects and shows the side inspector, while double-click and `Enter` open the original in the OS default application.
 - Core shortcuts are fixed initially, but commands and bindings are stored separately so user customization can be added later.
 
 ## Target keyboard flow
@@ -58,7 +63,8 @@ The normal `Tab` and `Shift+Tab` order must remain intact. Recall must not turn 
 | `Home` / `End` | Row start/end | Select the first or last item in the current visual row. |
 | `Mod+Home` / `Mod+End` | First/last result | Select the first or last visible item. |
 | `PageUp` / `PageDown` | Previous/next page | Move approximately one viewport while preserving the current column when possible. |
-| `Enter` or `Space` | Preview | Open the selected item in Recall's viewer. |
+| `Enter` | Open | Open the selected original in the OS default application. |
+| `Space` | Inspect | Show the selected item in the side inspector. |
 | `Mod+C` | Copy original file | Put the selected original on the native file clipboard. Editors retain their normal copy behavior. |
 | `Mod+Shift+C` | Copy path | Put the selected original's absolute path on the text clipboard. |
 | `Mod+Enter` | Open original | Open the selected original in its operating-system default application. |

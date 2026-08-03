@@ -9,7 +9,6 @@ import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
   CheckCircle2,
-  ChevronLeft,
   ChevronRight,
   CircleStop,
   FileQuestion,
@@ -32,6 +31,7 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -44,11 +44,14 @@ import {
   type CredentialStatus,
   type EmbeddingBatchJob,
   errorMessage,
+  type FolderGroup,
+  type IndexFailure,
   type MediaRuntimeInfo,
   type MediaSummary,
   type MediaType,
   type Operation,
   type Page,
+  type QueueSnapshot,
   type SearchResponse,
   type Source,
   thumbnailSource,
@@ -64,6 +67,7 @@ const WORKSPACE_QUERY_KEYS = [
   "embedding-batches",
   "media",
   "search",
+  "failures",
 ];
 
 function invalidateQueryKeys(queryClient: QueryClient, keys: string[]) {
@@ -80,16 +84,23 @@ function lastItem<T>(items: T[]) {
   return last;
 }
 
+function inspectorSideForCard(card: HTMLElement, workspace: HTMLElement) {
+  const cardBounds = card.getBoundingClientRect();
+  const workspaceBounds = workspace.getBoundingClientRect();
+  return cardBounds.left + cardBounds.width / 2 >
+    workspaceBounds.left + workspaceBounds.width / 2
+    ? ("left" as const)
+    : ("right" as const);
+}
+
 function resolveKeyboardScope({
   confirmation,
   mandatorySetup,
   settings,
-  viewer,
 }: {
   confirmation: boolean;
   mandatorySetup: boolean;
   settings: boolean;
-  viewer: boolean;
 }) {
   if (confirmation) {
     return "confirmation" as const;
@@ -100,22 +111,30 @@ function resolveKeyboardScope({
   if (settings) {
     return "settings" as const;
   }
-  if (viewer) {
-    return "viewer" as const;
-  }
   return "workspace" as const;
 }
 
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: the workspace coordinates independent query, selection, queue, and dialog states.
 export function HomePage() {
   const queryClient = useQueryClient();
   const [selectedSource, setSelectedSource] = useState<string | undefined>();
+  const [selectedGroup, setSelectedGroup] = useState<string | undefined>();
+  const [groupName, setGroupName] = useState("");
   const [showMissing, setShowMissing] = useState(false);
+  const [showIssues, setShowIssues] = useState(false);
+  const [issueSource, setIssueSource] = useState("");
+  const [issueCategory, setIssueCategory] = useState("");
+  const [issueStage, setIssueStage] = useState("");
+  const [includeResolvedIssues, setIncludeResolvedIssues] = useState(false);
+  const [selectedFailureIds, setSelectedFailureIds] = useState<Set<string>>(
+    () => new Set()
+  );
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
   const [queryText, setQueryText] = useState("");
   const [activeQuery, setActiveQuery] = useState("");
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [selectedItem, setSelectedItem] = useState<MediaSummary | null>(null);
-  const [selectedStartMs, setSelectedStartMs] = useState<number | null>(null);
+  const [inspectorSide, setInspectorSide] = useState<"left" | "right">("right");
   const [showSettings, setShowSettings] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [sourceToRemove, setSourceToRemove] = useState<Source | null>(null);
@@ -134,14 +153,125 @@ export function HomePage() {
   });
   const searchRef = useRef<HTMLInputElement>(null);
   const gridRef = useRef<HTMLUListElement>(null);
-  const viewerOpenerId = useRef<string | null>(null);
+  const selectionAnchorRef = useRef<{ id: string; top: number } | null>(null);
+  const inspectItem = useCallback((item: MediaSummary) => {
+    const card = gridRef.current?.querySelector<HTMLElement>(
+      `[data-media-id="${CSS.escape(item.id)}"]`
+    );
+    const workspace = gridRef.current?.closest<HTMLElement>(".workspace");
+    if (card && workspace) {
+      selectionAnchorRef.current = {
+        id: item.id,
+        top: card.getBoundingClientRect().top,
+      };
+      setInspectorSide(inspectorSideForCard(card, workspace));
+    }
+    setSelectedItemId(item.id);
+    setSelectedItem(item);
+  }, []);
+
+  useLayoutEffect(() => {
+    const anchor = selectionAnchorRef.current;
+    if (!(anchor && selectedItemId === anchor.id)) {
+      return;
+    }
+    const card = gridRef.current?.querySelector<HTMLElement>(
+      `[data-media-id="${CSS.escape(anchor.id)}"]`
+    );
+    const workspace = gridRef.current?.closest<HTMLElement>(".workspace");
+    if (card && workspace) {
+      const verticalShift = card.getBoundingClientRect().top - anchor.top;
+      if (Math.abs(verticalShift) > 0.5) {
+        workspace.scrollTop += verticalShift;
+      }
+    }
+    selectionAnchorRef.current = null;
+  }, [selectedItemId]);
+
+  useEffect(() => {
+    if (!selectedItemId) {
+      return;
+    }
+    const updateInspectorSide = () => {
+      const card = gridRef.current?.querySelector<HTMLElement>(
+        `[data-media-id="${CSS.escape(selectedItemId)}"]`
+      );
+      const workspace = gridRef.current?.closest<HTMLElement>(".workspace");
+      if (card && workspace) {
+        setInspectorSide(inspectorSideForCard(card, workspace));
+      }
+    };
+    updateInspectorSide();
+    window.addEventListener("resize", updateInspectorSide);
+    return () => window.removeEventListener("resize", updateInspectorSide);
+  }, [selectedItemId]);
+
+  const closeInspector = useCallback(() => {
+    const selectedId = selectedItemId;
+    selectionAnchorRef.current = null;
+    setSelectedItem(null);
+    if (selectedId) {
+      requestAnimationFrame(() => {
+        gridRef.current
+          ?.querySelector<HTMLElement>(
+            `[data-media-id="${CSS.escape(selectedId)}"]`
+          )
+          ?.focus();
+      });
+    }
+  }, [selectedItemId]);
 
   const status = useQuery({ queryKey: ["status"], queryFn: api.status });
   const embeddingSettings = resolvedEmbeddingSettings(status.data);
   const sources = useQuery({ queryKey: ["sources"], queryFn: api.sources });
+  const groups = useQuery({ queryKey: ["groups"], queryFn: api.groups });
   const operations = useQuery({
     queryKey: ["operations"],
     queryFn: api.operations,
+  });
+  const queue = useQuery({
+    queryKey: ["queue"],
+    queryFn: api.queue,
+    refetchInterval: 2000,
+  });
+  const failures = useQuery({
+    queryKey: [
+      "failures",
+      issueSource,
+      issueCategory,
+      issueStage,
+      includeResolvedIssues,
+    ],
+    queryFn: () =>
+      api.failures({
+        sourceId: issueSource || undefined,
+        category: issueCategory || undefined,
+        stage: issueStage || undefined,
+        includeResolved: includeResolvedIssues,
+      }),
+    refetchInterval: showIssues ? 5000 : false,
+  });
+  const retryFailures = useMutation({
+    mutationFn: (failureIds: string[]) => api.retryFailures(failureIds),
+    onSuccess: () => {
+      setSelectedFailureIds(new Set());
+      invalidateQueryKeys(queryClient, [
+        "failures",
+        "queue",
+        "operations",
+        "media",
+      ]);
+    },
+  });
+  const setLanePaused = useMutation({
+    mutationFn: ({
+      lane,
+      paused,
+    }: {
+      lane: "local" | "embedding";
+      paused: boolean;
+    }) => api.setLanePaused(lane, paused),
+    onSuccess: (snapshot) => queryClient.setQueryData(["queue"], snapshot),
   });
   const embeddingBatches = useQuery({
     queryKey: ["embedding-batches"],
@@ -150,14 +280,15 @@ export function HomePage() {
   });
   const mediaType = libraryFilter === "all" ? undefined : libraryFilter;
   const media = useInfiniteQuery({
-    queryKey: ["media", selectedSource, mediaType, showMissing],
+    queryKey: ["media", selectedSource, selectedGroup, mediaType, showMissing],
     queryFn: ({ pageParam }) =>
       loadLibraryMedia(
         showMissing,
         selectedSource,
         mediaType,
         pageParam,
-        MEDIA_PAGE_SIZE
+        MEDIA_PAGE_SIZE,
+        selectedGroup
       ),
     initialPageParam: 0,
     getNextPageParam: (lastPage) => {
@@ -166,8 +297,8 @@ export function HomePage() {
     },
   });
   const searchResults = useQuery({
-    queryKey: ["search", activeQuery, mediaType],
-    queryFn: () => api.search(activeQuery, mediaType),
+    queryKey: ["search", activeQuery, mediaType, selectedGroup],
+    queryFn: () => api.search(activeQuery, mediaType, selectedGroup),
     enabled: activeQuery.length > 0 && !showMissing,
   });
 
@@ -270,6 +401,15 @@ export function HomePage() {
       invalidateQueryKeys(queryClient, ["status", "sources", "media"]);
     },
   });
+  const createGroup = useMutation({
+    mutationFn: (name: string) => api.createGroup(name),
+    onSuccess: (group) => {
+      setGroupName("");
+      setSelectedGroup(group.id);
+      setSelectedSource(undefined);
+      queryClient.invalidateQueries({ queryKey: ["groups"] });
+    },
+  });
 
   const items = useMemo(
     () =>
@@ -302,20 +442,14 @@ export function HomePage() {
       !["completed", "failed", "canceled", "expired"].includes(batch.state)
   );
 
-  const openSettings = useCallback(() => setShowSettings(true), []);
-  const openItem = useCallback(
-    (item: MediaSummary) => {
-      viewerOpenerId.current = item.id;
-      setSelectedItemId(item.id);
-      setSelectedItem(item);
-      setSelectedStartMs(
-        searchResults.data?.results
-          .find((result) => result.item.id === item.id)
-          ?.matches?.find((match) => match.startMs !== null)?.startMs ?? null
-      );
-    },
-    [searchResults.data]
-  );
+  const openItem = useCallback((item: MediaSummary) => {
+    setSelectedItemId(item.id);
+    setSelectedItem(item);
+    api
+      .openOriginal(item.id)
+      .then(() => setCommandStatus("Opened original"))
+      .catch((error) => setCommandStatus(errorMessage(error)));
+  }, []);
   const loadMoreMedia = useCallback(() => {
     media.fetchNextPage().catch(() => undefined);
   }, [media.fetchNextPage]);
@@ -384,9 +518,8 @@ export function HomePage() {
 
   const keyboardScope = resolveKeyboardScope({
     confirmation: Boolean(sourceToRemove),
-    mandatorySetup: credentialStatus === "missing",
+    mandatorySetup: false,
     settings: showShortcuts || showSettings,
-    viewer: Boolean(selectedItem),
   });
 
   useKeyboardRouter({
@@ -415,17 +548,6 @@ export function HomePage() {
     enabled: true,
     gridRef,
     items,
-    navigateViewer: (direction) => {
-      if (!selectedItem) {
-        return;
-      }
-      const next = adjacentItem(items, selectedItem.id, direction);
-      if (next) {
-        setSelectedItem(next);
-        setSelectedItemId(next.id);
-        setSelectedStartMs(null);
-      }
-    },
     onCloseScope: () => {
       if (sourceToRemove) {
         setSourceToRemove(null);
@@ -434,17 +556,7 @@ export function HomePage() {
       } else if (showSettings) {
         setShowSettings(false);
       } else if (selectedItem) {
-        setSelectedItem(null);
-        requestAnimationFrame(() => {
-          const id = viewerOpenerId.current;
-          if (id) {
-            gridRef.current
-              ?.querySelector<HTMLElement>(
-                `[data-media-id="${CSS.escape(id)}"]`
-              )
-              ?.focus();
-          }
-        });
+        closeInspector();
       }
     },
     openOriginal: (id) => {
@@ -452,10 +564,7 @@ export function HomePage() {
         () => undefined
       );
     },
-    openPreview: (item) => {
-      viewerOpenerId.current = item.id;
-      setSelectedItem(item);
-    },
+    openPreview: inspectItem,
     openSettings: () => setShowSettings(true),
     openShortcuts: () => setShowShortcuts(true),
     revealOriginal: (id) => {
@@ -465,7 +574,15 @@ export function HomePage() {
     },
     scope: keyboardScope,
     searchRef,
-    selectItem: setSelectedItemId,
+    selectItem: (id) => {
+      setSelectedItemId(id);
+      if (selectedItem) {
+        const item = items.find((candidate) => candidate.id === id);
+        if (item) {
+          inspectItem(item);
+        }
+      }
+    },
     selectedItemId,
     setDraftQuery: setQueryText,
     setFilter: setLibraryFilter,
@@ -478,20 +595,46 @@ export function HomePage() {
       <Sidebar
         addingSource={addSource.isPending}
         configured={isConfigured}
+        groupName={groupName}
+        groupPending={createGroup.isPending}
+        groups={groups.data ?? []}
+        issueCount={queue.data?.activeIssueCount ?? 0}
         mediaCount={status.data?.mediaCount ?? 0}
         onAddSource={() => addSource.mutate()}
+        onCreateGroup={(name) => createGroup.mutate(name)}
+        onGroupNameChange={setGroupName}
         onOpenSettings={() => setShowSettings(true)}
         onRemoveSource={setSourceToRemove}
+        onSelectGroup={(groupId) => {
+          setSelectedGroup(groupId);
+          setSelectedSource(undefined);
+          setShowMissing(false);
+          setShowIssues(false);
+        }}
+        onSelectIssues={() => {
+          setActiveQuery("");
+          setSelectedSource(undefined);
+          setSelectedGroup(undefined);
+          setShowMissing(false);
+          setShowIssues(true);
+          setSelectedItem(null);
+          setSelectedItemId(null);
+        }}
         onSelectMissing={() => {
           setActiveQuery("");
           setSelectedSource(undefined);
           setShowMissing(true);
+          setShowIssues(false);
         }}
         onSelectSource={(sourceId) => {
           setSelectedSource(sourceId);
+          setSelectedGroup(undefined);
           setShowMissing(false);
+          setShowIssues(false);
         }}
+        selectedGroup={selectedGroup}
         selectedSource={selectedSource}
+        showIssues={showIssues}
         showMissing={showMissing}
         sources={sources.data ?? []}
         sourcesLoading={sources.isLoading}
@@ -507,8 +650,13 @@ export function HomePage() {
             )}
             <input
               aria-label="Search your media"
+              disabled={!isConfigured}
               onChange={(event) => setQueryText(event.target.value)}
-              placeholder="Describe a scene, sound, artist, date, or folder…"
+              placeholder={
+                isConfigured
+                  ? "Describe a scene, sound, artist, date, or folder…"
+                  : "Configure Gemini to search"
+              }
               ref={searchRef}
               value={queryText}
             />
@@ -529,7 +677,7 @@ export function HomePage() {
           </form>
           <button
             className="primary-button"
-            disabled={!isConfigured || addSource.isPending}
+            disabled={addSource.isPending}
             onClick={() => addSource.mutate()}
             type="button"
           >
@@ -545,66 +693,115 @@ export function HomePage() {
         <OperationArea
           active={activeOperation}
           batch={activeEmbeddingBatch}
+          onOpenIssues={() => setShowIssues(true)}
           retryable={retryableOperation}
         />
+        {queue.data && hasQueueActivity(queue.data) ? (
+          <QueueControls
+            onToggle={(lane, paused) => setLanePaused.mutate({ lane, paused })}
+            pending={setLanePaused.isPending}
+            snapshot={queue.data}
+          />
+        ) : null}
         {addSource.error ? <ErrorBanner error={addSource.error} /> : null}
-        <PartialSearchNotice
-          active={Boolean(activeQuery)}
-          incomplete={Boolean(searchResults.data?.incomplete)}
-        />
+        {showIssues ? (
+          <IssuesView
+            category={issueCategory}
+            failures={failures.data ?? []}
+            includeResolved={includeResolvedIssues}
+            loading={failures.isLoading}
+            onCategoryChange={setIssueCategory}
+            onIncludeResolvedChange={setIncludeResolvedIssues}
+            onRetry={(ids) => retryFailures.mutate(ids)}
+            onReveal={(mediaId) => api.revealOriginal(mediaId)}
+            onSelectionChange={setSelectedFailureIds}
+            onSourceChange={setIssueSource}
+            onStageChange={setIssueStage}
+            retryPending={retryFailures.isPending}
+            selectedIds={selectedFailureIds}
+            source={issueSource}
+            sources={sources.data ?? []}
+            stage={issueStage}
+          />
+        ) : (
+          <>
+            <PartialSearchNotice
+              active={Boolean(activeQuery)}
+              incomplete={Boolean(searchResults.data?.incomplete)}
+            />
 
-        <div className="content-header">
-          <div>
-            <p className="eyebrow">{contentHeader.eyebrow}</p>
-            <h1>{contentHeader.title}</h1>
-          </div>
-          <div className="header-actions">
-            <span className="result-count">{contentHeader.subtitle}</span>
-            {selectedSource ? (
-              <button
-                className="rescan-button"
-                disabled={Boolean(activeOperation) || rescanSource.isPending}
-                onClick={() => rescanSource.mutate(selectedSource)}
-                type="button"
-              >
-                <RefreshCw
-                  className={rescanSource.isPending ? "spin" : ""}
-                  size={13}
-                />
-                Rescan
-              </button>
-            ) : null}
-            <fieldset aria-label="Media type filter" className="segmented">
-              {(["all", "image", "video", "audio"] as const).map((filter) => (
-                <button
-                  className={libraryFilter === filter ? "active" : ""}
-                  key={filter}
-                  onClick={() => setLibraryFilter(filter)}
-                  type="button"
-                >
-                  {filterLabel(filter)}
-                </button>
-              ))}
-            </fieldset>
-          </div>
-        </div>
+            <div className="content-header">
+              <h1>{contentHeader.title}</h1>
+              <div className="header-actions">
+                <span className="result-count">{contentHeader.subtitle}</span>
+                {selectedSource ? (
+                  <button
+                    className="rescan-button"
+                    disabled={
+                      Boolean(activeOperation) || rescanSource.isPending
+                    }
+                    onClick={() => rescanSource.mutate(selectedSource)}
+                    type="button"
+                  >
+                    <RefreshCw
+                      className={rescanSource.isPending ? "spin" : ""}
+                      size={13}
+                    />
+                    Rescan
+                  </button>
+                ) : null}
+                <fieldset aria-label="Media type filter" className="segmented">
+                  {(["all", "image", "video", "audio"] as const).map(
+                    (filter) => (
+                      <button
+                        className={libraryFilter === filter ? "active" : ""}
+                        key={filter}
+                        onClick={() => setLibraryFilter(filter)}
+                        type="button"
+                      >
+                        {filterLabel(filter)}
+                      </button>
+                    )
+                  )}
+                </fieldset>
+              </div>
+            </div>
 
-        <MediaContent
-          configured={isConfigured}
-          error={activeQuery ? searchResults.error : media.error}
-          gridRef={gridRef}
-          hasMore={!activeQuery && media.hasNextPage}
-          items={items}
-          loading={activeQuery ? searchResults.isLoading : media.isLoading}
-          loadingMore={media.isFetchingNextPage}
-          onAdd={addSource.mutate}
-          onConfigure={openSettings}
-          onLoadMore={loadMoreMedia}
-          onOpen={openItem}
-          onSelect={setSelectedItemId}
-          selectedItemId={selectedItemId}
-        />
+            <MediaContent
+              error={activeQuery ? searchResults.error : media.error}
+              gridRef={gridRef}
+              hasMore={!activeQuery && media.hasNextPage}
+              items={items}
+              loading={activeQuery ? searchResults.isLoading : media.isLoading}
+              loadingMore={media.isFetchingNextPage}
+              onAdd={addSource.mutate}
+              onLoadMore={loadMoreMedia}
+              onOpen={openItem}
+              onSelect={inspectItem}
+              selectedItemId={selectedItemId}
+            />
+          </>
+        )}
       </section>
+
+      {selectedItem ? (
+        <SideInspector
+          failure={failures.data?.find(
+            (failure) =>
+              failure.mediaId === selectedItem.id && !failure.resolvedAt
+          )}
+          item={selectedItem}
+          onClose={closeInspector}
+          onRetry={(failureId) => retryFailures.mutate([failureId])}
+          onSaved={(item) => {
+            setSelectedItem(item);
+            queryClient.invalidateQueries({ queryKey: ["media"] });
+            queryClient.invalidateQueries({ queryKey: ["search"] });
+          }}
+          retryPending={retryFailures.isPending}
+          side={inspectorSide}
+        />
+      ) : null}
 
       <div aria-live="polite" className="command-status" role="status">
         {commandStatus}
@@ -616,7 +813,6 @@ export function HomePage() {
         credentialStatus={credentialStatus}
         embeddingDimensionOptions={embeddingSettings.options}
         embeddingDimensions={embeddingSettings.dimensions}
-        items={items}
         mediaRuntime={status.data?.mediaRuntime}
         onCadenceEnabledChange={(enabled) => {
           setCadenceEnabled(enabled);
@@ -630,30 +826,9 @@ export function HomePage() {
           );
         }}
         onCloseSettings={() => setShowSettings(false)}
-        onCloseViewer={() => {
-          setSelectedItem(null);
-          setSelectedStartMs(null);
-          requestAnimationFrame(() => {
-            const id = viewerOpenerId.current;
-            if (id) {
-              gridRef.current
-                ?.querySelector<HTMLElement>(
-                  `[data-media-id="${CSS.escape(id)}"]`
-                )
-                ?.focus();
-            }
-          });
-        }}
         onConfirmRemove={(sourceId) => removeSource.mutate(sourceId)}
         onDismissRemove={() => setSourceToRemove(null)}
-        onSelectItem={(item) => {
-          setSelectedItem(item);
-          setSelectedItemId(item?.id ?? null);
-          setSelectedStartMs(null);
-        }}
         removePending={removeSource.isPending}
-        selectedItem={selectedItem}
-        selectedStartMs={selectedStartMs}
         showSettings={showSettings}
         sourceToRemove={sourceToRemove}
       />
@@ -678,17 +853,12 @@ function WorkspaceDialogs({
   embeddingDimensionOptions,
   embeddingDimensions,
   mediaRuntime,
-  items,
   onCloseSettings,
   onCadenceEnabledChange,
   onCadenceWindowChange,
-  onCloseViewer,
   onConfirmRemove,
   onDismissRemove,
-  onSelectItem,
   removePending,
-  selectedItem,
-  selectedStartMs,
   showSettings,
   sourceToRemove,
 }: {
@@ -698,17 +868,12 @@ function WorkspaceDialogs({
   embeddingDimensionOptions: number[];
   embeddingDimensions: number;
   mediaRuntime: MediaRuntimeInfo | undefined;
-  items: MediaSummary[];
   onCloseSettings: () => void;
   onCadenceEnabledChange: (enabled: boolean) => void;
   onCadenceWindowChange: (milliseconds: number) => void;
-  onCloseViewer: () => void;
   onConfirmRemove: (sourceId: string) => void;
   onDismissRemove: () => void;
-  onSelectItem: (item: MediaSummary | null) => void;
   removePending: boolean;
-  selectedItem: MediaSummary | null;
-  selectedStartMs: number | null;
   showSettings: boolean;
   sourceToRemove: Source | null;
 }) {
@@ -716,30 +881,18 @@ function WorkspaceDialogs({
 
   return (
     <>
-      {credentialStatus === "missing" || showSettings ? (
+      {showSettings ? (
         <SettingsDialog
           cadenceEnabled={cadenceEnabled}
           cadenceWindowMs={cadenceWindowMs}
           configured={configured}
-          dismissible={credentialStatus !== "missing"}
+          dismissible
           embeddingDimensionOptions={embeddingDimensionOptions}
           embeddingDimensions={embeddingDimensions}
           mediaRuntime={mediaRuntime}
           onCadenceEnabledChange={onCadenceEnabledChange}
           onCadenceWindowChange={onCadenceWindowChange}
           onClose={onCloseSettings}
-        />
-      ) : null}
-      {selectedItem ? (
-        <Viewer
-          initialStartMs={selectedStartMs}
-          item={selectedItem}
-          onClose={onCloseViewer}
-          onNext={() => onSelectItem(adjacentItem(items, selectedItem.id, 1))}
-          onPrevious={() =>
-            onSelectItem(adjacentItem(items, selectedItem.id, -1))
-          }
-          showNavigation={items.length > 1}
         />
       ) : null}
       {sourceToRemove ? (
@@ -757,22 +910,71 @@ function WorkspaceDialogs({
 function OperationArea({
   active,
   batch,
+  onOpenIssues,
   retryable,
 }: {
   active: Operation | undefined;
   batch: EmbeddingBatchJob | undefined;
+  onOpenIssues: () => void;
   retryable: Operation | undefined;
 }) {
   if (active) {
     return <OperationBanner operation={active} />;
   }
   if (retryable) {
-    return <RetryOperationBanner operation={retryable} />;
+    return (
+      <RetryOperationBanner onOpenIssues={onOpenIssues} operation={retryable} />
+    );
   }
   if (batch) {
     return <EmbeddingBatchBanner batch={batch} />;
   }
   return null;
+}
+
+function QueueControls({
+  onToggle,
+  pending,
+  snapshot,
+}: {
+  onToggle: (lane: "local" | "embedding", paused: boolean) => void;
+  pending: boolean;
+  snapshot: QueueSnapshot;
+}) {
+  return (
+    <section aria-label="Indexing queue" className="queue-controls">
+      {(["local", "embedding"] as const).map((lane) => {
+        const state = snapshot[lane];
+        return (
+          <div key={lane}>
+            <strong>
+              {lane === "local" ? "Local indexing" : "Embeddings"}
+            </strong>
+            <span>
+              {state.active} active · {state.queued} queued · {state.failed}{" "}
+              failed
+            </span>
+            <button
+              disabled={pending}
+              onClick={() => onToggle(lane, !state.paused)}
+              type="button"
+            >
+              {state.paused ? "Resume" : "Pause"}
+            </button>
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+
+function hasQueueActivity(snapshot: QueueSnapshot) {
+  return (["local", "embedding"] as const).some((lane) => {
+    const state = snapshot[lane];
+    return (
+      state.active > 0 || state.queued > 0 || state.failed > 0 || state.paused
+    );
+  });
 }
 
 function EmbeddingBatchBanner({ batch }: { batch: EmbeddingBatchJob }) {
@@ -872,26 +1074,46 @@ function RemoveSourceDialog({
 function Sidebar({
   addingSource,
   configured,
+  groupName,
+  groupPending,
+  groups,
+  issueCount,
   mediaCount,
   onAddSource,
+  onCreateGroup,
+  onGroupNameChange,
   onOpenSettings,
   onRemoveSource,
+  onSelectIssues,
   onSelectMissing,
   onSelectSource,
+  onSelectGroup,
+  selectedGroup,
   selectedSource,
+  showIssues,
   showMissing,
   sources,
   sourcesLoading,
 }: {
   addingSource: boolean;
   configured: boolean;
+  groupName: string;
+  groupPending: boolean;
+  groups: FolderGroup[];
+  issueCount: number;
   mediaCount: number;
   onAddSource: () => void;
+  onCreateGroup: (name: string) => void;
+  onGroupNameChange: (name: string) => void;
   onOpenSettings: () => void;
   onRemoveSource: (source: Source) => void;
+  onSelectIssues: () => void;
   onSelectMissing: () => void;
   onSelectSource: (sourceId: string | undefined) => void;
+  onSelectGroup: (groupId: string) => void;
+  selectedGroup: string | undefined;
   selectedSource: string | undefined;
+  showIssues: boolean;
   showMissing: boolean;
   sources: Source[];
   sourcesLoading: boolean;
@@ -907,7 +1129,7 @@ function Sidebar({
       <nav aria-label="Library" className="nav-section">
         <p className="nav-heading">Library</p>
         <button
-          className={`nav-item ${selectedSource || showMissing ? "" : "active"}`}
+          className={`nav-item ${selectedSource || selectedGroup || showMissing || showIssues ? "" : "active"}`}
           onClick={() => onSelectSource(undefined)}
           type="button"
         >
@@ -921,6 +1143,45 @@ function Sidebar({
         >
           <FileQuestion size={16} /> Missing
         </button>
+        <button
+          className={`nav-item ${showIssues ? "active" : ""}`}
+          onClick={onSelectIssues}
+          type="button"
+        >
+          <AlertTriangle size={16} /> Issues
+          {issueCount > 0 ? <span>{issueCount}</span> : null}
+        </button>
+      </nav>
+      <nav aria-label="Groups" className="nav-section">
+        <div className="nav-heading-row">
+          <p className="nav-heading">Groups</p>
+          <button
+            aria-label="Create group"
+            className="icon-button"
+            disabled={groupPending || !groupName.trim()}
+            onClick={() => onCreateGroup(groupName.trim())}
+            type="button"
+          >
+            <FolderPlus size={15} />
+          </button>
+        </div>
+        <input
+          aria-label="Group name"
+          onChange={(event) => onGroupNameChange(event.target.value)}
+          placeholder="New group"
+          value={groupName}
+        />
+        {groups.map((group) => (
+          <button
+            className={`nav-item ${selectedGroup === group.id ? "active" : ""}`}
+            key={group.id}
+            onClick={() => onSelectGroup(group.id)}
+            type="button"
+          >
+            <Folder size={16} />
+            <span className="source-name">{group.name}</span>
+          </button>
+        ))}
       </nav>
       <nav aria-label="Sources" className="nav-section source-list">
         <div className="nav-heading-row">
@@ -928,7 +1189,7 @@ function Sidebar({
           <button
             aria-label="Add source"
             className="icon-button"
-            disabled={!configured || addingSource}
+            disabled={addingSource}
             onClick={onAddSource}
             type="button"
           >
@@ -983,32 +1244,198 @@ function Sidebar({
   );
 }
 
+function IssuesView({
+  category,
+  failures,
+  includeResolved,
+  loading,
+  onCategoryChange,
+  onIncludeResolvedChange,
+  onRetry,
+  onReveal,
+  onSelectionChange,
+  onSourceChange,
+  onStageChange,
+  retryPending,
+  selectedIds,
+  source,
+  sources,
+  stage,
+}: {
+  category: string;
+  failures: IndexFailure[];
+  includeResolved: boolean;
+  loading: boolean;
+  onCategoryChange: (value: string) => void;
+  onIncludeResolvedChange: (value: boolean) => void;
+  onRetry: (ids: string[]) => void;
+  onReveal: (mediaId: string) => Promise<void>;
+  onSelectionChange: (ids: Set<string>) => void;
+  onSourceChange: (value: string) => void;
+  onStageChange: (value: string) => void;
+  retryPending: boolean;
+  selectedIds: Set<string>;
+  source: string;
+  sources: Source[];
+  stage: string;
+}) {
+  const activeFailures = failures.filter((failure) => !failure.resolvedAt);
+  const toggle = (id: string) => {
+    const next = new Set(selectedIds);
+    if (next.has(id)) {
+      next.delete(id);
+    } else {
+      next.add(id);
+    }
+    onSelectionChange(next);
+  };
+  return (
+    <section className="issues-view">
+      <header className="issues-header">
+        <h1>Issues</h1>
+        <span className="result-count">{activeFailures.length} active</span>
+      </header>
+      <div className="issues-toolbar">
+        <select
+          aria-label="Issue source"
+          onChange={(event) => onSourceChange(event.target.value)}
+          value={source}
+        >
+          <option value="">All sources</option>
+          {sources.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.name}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="Issue category"
+          onChange={(event) => onCategoryChange(event.target.value)}
+          value={category}
+        >
+          <option value="">All categories</option>
+          <option value="unreadable_file">Unreadable file</option>
+          <option value="unsupported_format">Unsupported format</option>
+          <option value="filesystem">Filesystem</option>
+          <option value="provider">Provider</option>
+          <option value="runtime">Runtime</option>
+        </select>
+        <select
+          aria-label="Issue stage"
+          onChange={(event) => onStageChange(event.target.value)}
+          value={stage}
+        >
+          <option value="">All stages</option>
+          <option value="local">Local</option>
+          <option value="embedding">Embedding</option>
+        </select>
+        <label className="resolved-toggle">
+          <input
+            checked={includeResolved}
+            onChange={(event) => onIncludeResolvedChange(event.target.checked)}
+            type="checkbox"
+          />
+          Resolved
+        </label>
+        <button
+          className="primary-button"
+          disabled={selectedIds.size === 0 || retryPending}
+          onClick={() => onRetry([...selectedIds])}
+          type="button"
+        >
+          {retryPending ? <LoaderCircle className="spin" size={16} /> : null}
+          Retry selected
+        </button>
+      </div>
+      {loading ? (
+        <div className="issues-empty">
+          <LoaderCircle className="spin" />
+        </div>
+      ) : null}
+      {!loading && failures.length === 0 ? (
+        <div className="issues-empty">
+          <CheckCircle2 size={28} />
+          <h2>No issues</h2>
+        </div>
+      ) : null}
+      {failures.length > 0 ? (
+        <ul className="issues-list">
+          {failures.map((failure) => (
+            <li
+              className={failure.resolvedAt ? "resolved" : ""}
+              key={failure.id}
+            >
+              <input
+                aria-label={`Select ${failure.relativePath ?? "issue"}`}
+                checked={selectedIds.has(failure.id)}
+                disabled={Boolean(failure.resolvedAt)}
+                onChange={() => toggle(failure.id)}
+                type="checkbox"
+              />
+              <div className="issue-main">
+                <strong>{failureReason(failure)}</strong>
+                <span>{failure.relativePath ?? failure.sourceName}</span>
+                <small>
+                  {failure.sourceName} · {failure.stage} ·{" "}
+                  {failure.occurrenceCount}{" "}
+                  {failure.occurrenceCount === 1 ? "attempt" : "attempts"}
+                </small>
+                <details>
+                  <summary>Technical details</summary>
+                  <code>{failure.error}</code>
+                </details>
+              </div>
+              <div className="issue-actions">
+                {failure.mediaId ? (
+                  <button
+                    className="secondary-button"
+                    onClick={() => onReveal(failure.mediaId as string)}
+                    type="button"
+                  >
+                    Reveal
+                  </button>
+                ) : null}
+                {failure.resolvedAt ? null : (
+                  <button
+                    className="secondary-button"
+                    disabled={retryPending}
+                    onClick={() => onRetry([failure.id])}
+                    type="button"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
+  );
+}
+
 const MediaContent = memo(function MediaContent({
-  configured,
   error,
   hasMore,
   items,
   loading,
   loadingMore,
   onAdd,
-  onConfigure,
   onLoadMore,
   onOpen,
   onSelect,
   selectedItemId,
   gridRef,
 }: {
-  configured: boolean;
   error: unknown;
   hasMore: boolean;
   items: MediaSummary[];
   loading: boolean;
   loadingMore: boolean;
   onAdd: () => void;
-  onConfigure: () => void;
   onLoadMore: () => void;
   onOpen: (item: MediaSummary) => void;
-  onSelect: (id: string) => void;
+  onSelect: (item: MediaSummary) => void;
   selectedItemId: string | null;
   gridRef: RefObject<HTMLUListElement | null>;
 }) {
@@ -1035,22 +1462,10 @@ const MediaContent = memo(function MediaContent({
         <div className="empty-icon">
           <ImageIcon />
         </div>
-        <h2>
-          {configured
-            ? "Add your first media folder"
-            : "Connect Gemini to begin"}
-        </h2>
-        <p>
-          Recall references originals in place. It never moves or modifies your
-          media.
-        </p>
-        <button
-          className="primary-button"
-          onClick={configured ? onAdd : onConfigure}
-          type="button"
-        >
-          {configured ? <FolderPlus size={16} /> : <Sparkles size={16} />}
-          {configured ? "Choose folder" : "Configure Gemini"}
+        <h2>Add your first media folder</h2>
+        <button className="primary-button" onClick={onAdd} type="button">
+          <FolderPlus size={16} />
+          Choose folder
         </button>
       </div>
     );
@@ -1092,7 +1507,7 @@ const MediaCard = memo(function MediaCard({
 }: {
   item: MediaSummary;
   onOpen: (item: MediaSummary) => void;
-  onSelect: (id: string) => void;
+  onSelect: (item: MediaSummary) => void;
   selected: boolean;
 }) {
   const thumbnail = thumbnailSource(item.thumbnailUrl);
@@ -1101,7 +1516,7 @@ const MediaCard = memo(function MediaCard({
       aria-pressed={selected}
       className={`media-card ${selected ? "selected" : ""}`}
       data-media-id={item.id}
-      onClick={() => onSelect(item.id)}
+      onClick={() => onSelect(item)}
       onDoubleClick={() => onOpen(item)}
       tabIndex={selected ? 0 : -1}
       type="button"
@@ -1222,35 +1637,29 @@ function OperationBanner({ operation }: { operation: Operation }) {
   );
 }
 
-function RetryOperationBanner({ operation }: { operation: Operation }) {
-  const queryClient = useQueryClient();
-  const retry = useMutation({
-    mutationFn: () => api.retryOperation(operation.id),
-    onSuccess: () =>
-      queryClient.invalidateQueries({ queryKey: ["operations"] }),
-  });
+function RetryOperationBanner({
+  onOpenIssues,
+  operation,
+}: {
+  onOpenIssues: () => void;
+  operation: Operation;
+}) {
   return (
     <div className="operation-banner operation-failed">
       <AlertTriangle size={17} />
       <div>
         <strong>Indexing finished with {operation.failedItems} failed</strong>
-        <span>Successful items remain searchable.</span>
       </div>
       <div />
       <span className="operation-count">
         {operation.completedItems}/{operation.totalItems} processed
       </span>
       <button
-        aria-label="Retry failed items"
-        disabled={retry.isPending}
-        onClick={() => retry.mutate()}
+        aria-label="View indexing issues"
+        onClick={onOpenIssues}
         type="button"
       >
-        {retry.isPending ? (
-          <LoaderCircle className="spin" size={17} />
-        ) : (
-          "Retry"
-        )}
+        View issues
       </button>
     </div>
   );
@@ -1640,178 +2049,117 @@ function formatApiCost(value: number) {
   }).format(value);
 }
 
-function Viewer({
-  initialStartMs,
+function SideInspector({
+  failure,
   item,
   onClose,
-  onNext,
-  onPrevious,
-  showNavigation,
+  onRetry,
+  onSaved,
+  retryPending,
+  side,
 }: {
-  initialStartMs: number | null;
+  failure: IndexFailure | undefined;
   item: MediaSummary;
   onClose: () => void;
-  onNext: () => void;
-  onPrevious: () => void;
-  showNavigation: boolean;
+  onRetry: (failureId: string) => void;
+  onSaved: (item: MediaSummary) => void;
+  retryPending: boolean;
+  side: "left" | "right";
 }) {
-  const thumbnail = thumbnailSource(item.thumbnailUrl);
-  const asset = useQuery({
-    queryKey: ["media-asset", item.id],
-    queryFn: async () => thumbnailSource(await api.mediaAssetPath(item.id)),
-    enabled: item.availability === "available",
+  const [note, setNote] = useState(item.userNote);
+  const saveNote = useMutation({
+    mutationFn: () => api.saveMediaNote(item.id, note),
+    onSuccess: onSaved,
   });
-  const mediaSource =
-    item.mediaType === "image" ? (asset.data ?? thumbnail) : asset.data;
+  useEffect(() => setNote(item.userNote), [item.userNote]);
   return (
-    <div
-      aria-label={item.filename}
-      aria-modal="true"
-      className="viewer"
-      role="dialog"
+    <aside
+      aria-label={`${item.filename} inspector`}
+      className={`side-inspector ${side}`}
     >
+      <header>
+        <h2 title={item.filename}>{item.filename}</h2>
+        <button aria-label="Close inspector" onClick={onClose} type="button">
+          <X size={18} />
+        </button>
+      </header>
+      <dl>
+        <dt>Status</dt>
+        <dd>{statusLabel(item.indexStatus)}</dd>
+        <dt>Availability</dt>
+        <dd>{item.availability}</dd>
+        <dt>Format</dt>
+        <dd>{item.sourceFormat.toUpperCase()}</dd>
+        <dt>Dimensions</dt>
+        <dd>{mediaDetailsLabel(item)}</dd>
+        <dt>Path</dt>
+        <dd>{item.relativePath}</dd>
+      </dl>
+      {failure ? (
+        <section className="inspector-issue">
+          <strong>{failureReason(failure)}</strong>
+          <span>
+            {failure.occurrenceCount}{" "}
+            {failure.occurrenceCount === 1 ? "attempt" : "attempts"}
+          </span>
+          <details>
+            <summary>Technical details</summary>
+            <code>{failure.error}</code>
+          </details>
+          <button
+            className="secondary-button full-button"
+            disabled={retryPending}
+            onClick={() => onRetry(failure.id)}
+            type="button"
+          >
+            {retryPending ? <LoaderCircle className="spin" size={16} /> : null}
+            Retry indexing
+          </button>
+        </section>
+      ) : null}
+      {!failure && item.indexError ? (
+        <p className="error-banner">{item.indexError}</p>
+      ) : null}
+      <label htmlFor={`note-${item.id}`}>Note</label>
+      <textarea
+        id={`note-${item.id}`}
+        maxLength={4000}
+        onChange={(event) => setNote(event.target.value)}
+        rows={5}
+        value={note}
+      />
+      {item.noteEmbeddingState === "current" ? null : (
+        <div className="note-state">{item.noteEmbeddingState}</div>
+      )}
+      {saveNote.error ? <ErrorBanner error={saveNote.error} /> : null}
       <button
-        aria-label="Close viewer"
-        className="viewer-close"
-        onClick={onClose}
+        className="primary-button full-button"
+        disabled={saveNote.isPending || note.trim() === item.userNote}
+        onClick={() => saveNote.mutate()}
         type="button"
       >
-        <X />
-      </button>
-      <div className="viewer-stage">
-        <ViewerMedia
-          initialStartMs={initialStartMs}
-          item={item}
-          mediaSource={mediaSource}
-        />
-        {showNavigation ? (
-          <>
-            <button
-              aria-label="Previous media"
-              className="viewer-navigation previous"
-              onClick={onPrevious}
-              type="button"
-            >
-              <ChevronLeft />
-            </button>
-            <button
-              aria-label="Next media"
-              className="viewer-navigation next"
-              onClick={onNext}
-              type="button"
-            >
-              <ChevronRight />
-            </button>
-          </>
+        {saveNote.isPending ? (
+          <LoaderCircle className="spin" size={16} />
         ) : null}
-      </div>
-      <aside className="viewer-inspector">
-        <p className="eyebrow">{item.visualKind}</p>
-        <h2>{item.filename}</h2>
-        <p>{item.relativePath}</p>
-        <dl>
-          <dt>Status</dt>
-          <dd>{statusLabel(item.indexStatus)}</dd>
-          <dt>Availability</dt>
-          <dd>{item.availability}</dd>
-          <dt>Format</dt>
-          <dd>
-            {item.sourceFormat.toUpperCase()} · {item.mimeType}
-          </dd>
-          <dt>Presentation</dt>
-          <dd>
-            {item.visualKind}
-            {item.frameCount
-              ? ` · ${item.frameCount} frame${item.frameCount === 1 ? "" : "s"}`
-              : ""}
-          </dd>
-          <dt>Dimensions</dt>
-          <dd>{mediaDetailsLabel(item)}</dd>
-          <dt>Captured</dt>
-          <dd>
-            {item.capturedAt ? new Date(item.capturedAt).toLocaleString() : "—"}
-          </dd>
-          <dt>Embedding input</dt>
-          <dd>
-            {embeddingTransformLabel(item.embeddingTransform)}
-            {item.embeddingTruncated ? " · truncated" : ""}
-          </dd>
-        </dl>
-        <button
-          className="primary-button full-button"
-          disabled={item.availability !== "available"}
-          onClick={() => api.openOriginal(item.id)}
-          type="button"
-        >
-          Open original
-        </button>
-        <button
-          className="secondary-button full-button"
-          disabled={item.availability !== "available"}
-          onClick={() => api.revealOriginal(item.id)}
-          type="button"
-        >
-          Reveal in Explorer
-        </button>
-      </aside>
-    </div>
-  );
-}
-
-function ViewerMedia({
-  initialStartMs,
-  item,
-  mediaSource,
-}: {
-  initialStartMs: number | null;
-  item: MediaSummary;
-  mediaSource: string | null | undefined;
-}) {
-  if (!mediaSource) {
-    return <ImageIcon size={64} />;
-  }
-  if (item.mediaType === "video") {
-    return (
-      // Source libraries do not provide caption sidecars. Recall preserves the
-      // original media controls and does not fabricate inaccessible captions.
-      // biome-ignore lint/a11y/useMediaCaption: no caption source exists
-      <video
-        controls
-        onLoadedMetadata={(event) => {
-          if (initialStartMs !== null) {
-            event.currentTarget.currentTime = initialStartMs / 1000;
-          }
-        }}
-        src={mediaSource}
-      />
-    );
-  }
-  if (item.mediaType === "audio") {
-    return (
-      <div className="audio-player">
-        <Music size={64} />
-        <strong>{item.title || item.filename}</strong>
-        {item.artist ? <span>{item.artist}</span> : null}
-        {/* biome-ignore lint/a11y/useMediaCaption: audio library files have no caption sidecars */}
-        <audio
-          controls
-          onLoadedMetadata={(event) => {
-            if (initialStartMs !== null) {
-              event.currentTarget.currentTime = initialStartMs / 1000;
-            }
-          }}
-          src={mediaSource}
-        />
-      </div>
-    );
-  }
-  return (
-    <img
-      alt={item.filename}
-      height={item.height ?? 512}
-      src={mediaSource}
-      width={item.width ?? 512}
-    />
+        Save note
+      </button>
+      <button
+        className="secondary-button full-button"
+        disabled={item.availability !== "available"}
+        onClick={() => api.openOriginal(item.id)}
+        type="button"
+      >
+        Open original
+      </button>
+      <button
+        className="secondary-button full-button"
+        disabled={item.availability !== "available"}
+        onClick={() => api.revealOriginal(item.id)}
+        type="button"
+      >
+        Reveal in Explorer
+      </button>
+    </aside>
   );
 }
 
@@ -1829,12 +2177,13 @@ function loadLibraryMedia(
   sourceId: string | undefined,
   mediaType: MediaType | undefined,
   offset: number,
-  limit: number
+  limit: number,
+  groupId?: string
 ) {
   if (showMissing) {
     return api.missingMedia(sourceId, mediaType, offset, limit);
   }
-  return api.media(sourceId, mediaType, offset, limit);
+  return api.media(sourceId, mediaType, offset, limit, groupId);
 }
 
 function resolveVisibleItems(
@@ -1859,20 +2208,17 @@ function resolveContentHeader(
 ) {
   if (showMissing) {
     return {
-      eyebrow: "Unavailable originals",
       subtitle: `${mediaCount} missing items`,
       title: "Missing media",
     };
   }
   if (query) {
     return {
-      eyebrow: "Search results",
       subtitle: `${searchCount} semantic matches`,
       title: `“${query}”`,
     };
   }
   return {
-    eyebrow: "Your library",
     subtitle: `${mediaCount} referenced items`,
     title: selectedSourceName(sources, selectedSource),
   };
@@ -1889,6 +2235,23 @@ function selectedSourceName(
 
 function statusLabel(status: MediaSummary["indexStatus"]) {
   return status.replace("_", " ");
+}
+
+function failureReason(failure: IndexFailure) {
+  const labels: Record<string, string> = {
+    credentials_missing: "Gemini credentials missing",
+    decode_failed: "Couldn’t decode file",
+    empty_file: "Empty file",
+    filesystem_error: "Filesystem error",
+    metadata_unreadable: "Couldn’t read metadata",
+    network_error: "Network error",
+    provider_error: "Provider error",
+    quota_exceeded: "Provider quota exceeded",
+    runtime_error: "Runtime error",
+    runtime_unavailable: "Media runtime unavailable",
+    unsupported_format: "Unsupported format",
+  };
+  return labels[failure.diagnosticCode] ?? "Couldn’t index file";
 }
 
 function mediaDetailsLabel(item: MediaSummary) {
@@ -1914,41 +2277,6 @@ function filterLabel(filter: LibraryFilter) {
     return "Audio";
   }
   return "All";
-}
-
-function embeddingTransformLabel(
-  transform: MediaSummary["embeddingTransform"]
-) {
-  switch (transform) {
-    case "original":
-      return "Original file";
-    case "still_image_transcode":
-      return "Optimized image derivative";
-    case "animation_transcode":
-      return "MP4 animation derivative";
-    case "video_transcode":
-      return "MP4 video derivative";
-    case "video_clip":
-      return "MP4 video clip";
-    case "audio_transcode":
-      return "AAC audio derivative";
-    case "audio_clip":
-      return "AAC audio segment";
-    default:
-      return "Not prepared";
-  }
-}
-
-function adjacentItem(
-  items: MediaSummary[],
-  currentId: string,
-  direction: -1 | 1
-) {
-  const index = items.findIndex((item) => item.id === currentId);
-  if (index < 0 || items.length === 0) {
-    return null;
-  }
-  return items[(index + direction + items.length) % items.length] ?? null;
 }
 
 export const Component = HomePage;

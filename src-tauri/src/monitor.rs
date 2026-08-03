@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
+    catalog::CatalogRepository,
     domain::Source,
     error::{RecallError, Result},
     index::IndexingCoordinator,
@@ -24,6 +25,7 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 pub struct SourceMonitor {
     watcher: Mutex<RecommendedWatcher>,
     roots: Arc<Mutex<HashMap<Uuid, PathBuf>>>,
+    catalog: Arc<CatalogRepository>,
 }
 
 impl SourceMonitor {
@@ -70,6 +72,7 @@ impl SourceMonitor {
         let monitor = Arc::new(Self {
             watcher: Mutex::new(watcher),
             roots,
+            catalog: indexer.catalog_handle(),
         });
         for source in sources {
             if let Err(error) = monitor.watch_source(source) {
@@ -83,7 +86,7 @@ impl SourceMonitor {
             }
         }
 
-        let task_roots = monitor.roots.clone();
+        let task_monitor = monitor.clone();
         tauri::async_runtime::spawn(async move {
             let mut pending = HashMap::<Uuid, tokio::time::Instant>::new();
             let mut poll = tokio::time::interval(Duration::from_millis(500));
@@ -116,9 +119,16 @@ impl SourceMonitor {
                         }
                     }
                     _ = reconcile.tick() => {
-                        let ids = task_roots.lock()
-                            .expect("source roots poisoned")
-                            .keys().copied().collect::<Vec<_>>();
+                        let sources = indexer.catalog().list_sources().unwrap_or_default();
+                        for source in &sources {
+                            if source.root_path.is_dir() && !source.watch_active {
+                                if let Err(error) = task_monitor.watch_source(source) {
+                                    tracing::debug!(source_id = %source.id, error = %error,
+                                        "source watcher recovery deferred");
+                                }
+                            }
+                        }
+                        let ids = sources.into_iter().map(|source| source.id).collect::<Vec<_>>();
                         let deadline = tokio::time::Instant::now() + EVENT_DEBOUNCE;
                         for id in ids {
                             pending.insert(id, deadline);
@@ -143,7 +153,8 @@ impl SourceMonitor {
             .watch(&source.root_path, RecursiveMode::Recursive)
             .map_err(|error| {
                 RecallError::Internal(format!("could not monitor source {}: {error}", source.id))
-            })
+            })?;
+        self.catalog.set_source_watch_active(source.id, true)
     }
 
     pub fn unwatch_source(&self, source_id: Uuid, path: &Path) {
@@ -151,6 +162,7 @@ impl SourceMonitor {
             .lock()
             .expect("source roots poisoned")
             .remove(&source_id);
+        let _ = self.catalog.set_source_watch_active(source_id, false);
         if let Err(error) = self
             .watcher
             .lock()

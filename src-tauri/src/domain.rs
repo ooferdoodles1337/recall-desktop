@@ -14,6 +14,9 @@ pub struct Source {
     pub availability: SourceAvailability,
     pub last_reconciled_at: Option<DateTime<Utc>>,
     pub last_monitor_error: Option<String>,
+    pub watch_active: bool,
+    pub indexing_paused: bool,
+    pub indexing_priority: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +310,11 @@ pub struct MediaItem {
     pub availability: MediaAvailability,
     pub missing_since: Option<DateTime<Utc>>,
     pub content_revision: u64,
+    pub in_scope: bool,
+    pub user_note: String,
+    pub note_revision: u64,
+    pub note_updated_at: Option<DateTime<Utc>>,
+    pub note_embedding_state: NoteEmbeddingState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,6 +346,123 @@ pub struct MediaSummary {
     pub index_error: Option<String>,
     pub availability: MediaAvailability,
     pub missing_since: Option<DateTime<Utc>>,
+    pub in_scope: bool,
+    pub user_note: String,
+    pub note_embedding_state: NoteEmbeddingState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteEmbeddingState {
+    Current,
+    Pending,
+    Embedding,
+    Failed,
+}
+
+impl TryFrom<&str> for NoteEmbeddingState {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "current" => Ok(Self::Current),
+            "pending" => Ok(Self::Pending),
+            "embedding" => Ok(Self::Embedding),
+            "failed" => Ok(Self::Failed),
+            _ => Err(format!("unknown note embedding state: {value}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderReference {
+    pub source_id: Uuid,
+    pub relative_folder: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderGroup {
+    pub id: Uuid,
+    pub name: String,
+    pub folders: Vec<FolderReference>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceRuleAction {
+    Include,
+    Exclude,
+}
+
+impl SourceRuleAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Include => "include",
+            Self::Exclude => "exclude",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceIndexRule {
+    pub id: Uuid,
+    pub source_id: Uuid,
+    pub relative_folder: PathBuf,
+    pub action: SourceRuleAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulePreview {
+    pub source_id: Uuid,
+    pub supported_media_count: u64,
+    pub indexed_items_affected: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueLaneSnapshot {
+    pub paused: bool,
+    pub queued: u64,
+    pub active: u64,
+    pub completed: u64,
+    pub skipped: u64,
+    pub failed: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSnapshot {
+    pub local: QueueLaneSnapshot,
+    pub embedding: QueueLaneSnapshot,
+    pub sources: Vec<Source>,
+    pub active_issue_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexFailure {
+    pub id: Uuid,
+    pub source_id: Uuid,
+    pub source_name: String,
+    pub media_id: Option<Uuid>,
+    pub relative_path: Option<PathBuf>,
+    pub stage: String,
+    pub category: String,
+    pub diagnostic_code: String,
+    pub retryable: bool,
+    pub occurrence_count: u64,
+    pub first_seen_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub file_size: Option<u64>,
+    pub resolved_at: Option<DateTime<Utc>>,
+    pub resolution: Option<String>,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

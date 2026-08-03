@@ -107,11 +107,12 @@ impl AppState {
             ),
             Some(_) => {}
         }
+        let verified_ffmpeg_path = media_runtime.available.then_some(ffmpeg_path).flatten();
         let indexer = Arc::new(IndexingCoordinator::new(
             catalog.clone(),
             credentials.clone(),
             directory.join("thumbnails"),
-            ffmpeg_path,
+            verified_ffmpeg_path,
             batches.clone(),
         ));
         let monitor_started = Instant::now();

@@ -8,15 +8,19 @@ import {
 } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { MediaSummary, Operation, Source } from "@/lib/recall-api";
+import type {
+  IndexFailure,
+  MediaSummary,
+  Operation,
+  Source,
+} from "@/lib/recall-api";
 import { HomePage } from "./home";
 
 const ADD_FOLDER = /add folder/i;
 const BATCH_STATUS = /512 items · JSONL · running/i;
 const CANCEL_INDEXING = /cancel indexing/i;
-const CONNECT_GEMINI = /connect gemini/i;
-const DISCLOSURE = /sends selected media content/i;
 const EPISODE_FILE = /episode\.flac/i;
+const FAILURE_ATTEMPTS = /49 attempts/i;
 const MISSING_MEDIA = /missing/i;
 const RIVER_FILE = /river\.jpg/i;
 const SEARCH_MEDIA = /search your media/i;
@@ -28,9 +32,10 @@ const mocks = vi.hoisted(() => ({
   chooseFolder: vi.fn(),
   copyOriginalFile: vi.fn(),
   copyOriginalPath: vi.fn(),
+  createGroup: vi.fn(),
   embeddingBatches: vi.fn(),
+  failures: vi.fn(),
   media: vi.fn(),
-  mediaAssetPath: vi.fn(),
   missingMedia: vi.fn(),
   openOriginal: vi.fn(),
   operations: vi.fn(),
@@ -39,6 +44,11 @@ const mocks = vi.hoisted(() => ({
   removeSource: vi.fn(),
   revealOriginal: vi.fn(),
   retryOperation: vi.fn(),
+  retryFailures: vi.fn(),
+  groups: vi.fn(),
+  queue: vi.fn(),
+  saveMediaNote: vi.fn(),
+  setLanePaused: vi.fn(),
   saveGemini: vi.fn(),
   scanSource: vi.fn(),
   search: vi.fn(),
@@ -75,6 +85,9 @@ const source: Source = {
   lastMonitorError: null,
   name: "Pictures",
   rootPath: "C:\\Pictures",
+  watchActive: true,
+  indexingPaused: false,
+  indexingPriority: 0,
 };
 
 const item: MediaSummary = {
@@ -101,6 +114,9 @@ const item: MediaSummary = {
   thumbnailUrl: "asset://thumbnail.jpg",
   width: 800,
   visualKind: "still",
+  inScope: true,
+  userNote: "",
+  noteEmbeddingState: "current",
 };
 
 const secondItem: MediaSummary = {
@@ -108,6 +124,25 @@ const secondItem: MediaSummary = {
   filename: "forest.jpg",
   id: "media-2",
   relativePath: "forest.jpg",
+};
+
+const emptyFileFailure: IndexFailure = {
+  category: "unreadable_file",
+  diagnosticCode: "empty_file",
+  error: "File is empty (0 bytes)",
+  fileSize: 0,
+  firstSeenAt: "2026-07-29T15:22:39Z",
+  id: "failure-1",
+  lastSeenAt: "2026-07-30T03:20:08Z",
+  mediaId: item.id,
+  occurrenceCount: 49,
+  relativePath: "river.jpg",
+  resolution: null,
+  resolvedAt: null,
+  retryable: false,
+  sourceId: source.id,
+  sourceName: source.name,
+  stage: "local",
 };
 
 function wrapper() {
@@ -133,6 +168,29 @@ beforeEach(() => {
     sourceCount: 0,
   });
   mocks.sources.mockResolvedValue([]);
+  mocks.groups.mockResolvedValue([]);
+  mocks.failures.mockResolvedValue([]);
+  mocks.queue.mockResolvedValue({
+    activeIssueCount: 0,
+    local: {
+      paused: false,
+      queued: 0,
+      active: 0,
+      completed: 0,
+      skipped: 0,
+      failed: 0,
+    },
+    embedding: {
+      paused: false,
+      queued: 0,
+      active: 0,
+      completed: 0,
+      skipped: 0,
+      failed: 0,
+    },
+    sources: [],
+  });
+  mocks.retryFailures.mockResolvedValue([]);
   mocks.apiUsage.mockResolvedValue({
     allTime: {
       estimatedCostUsd: 1.25,
@@ -164,7 +222,8 @@ beforeEach(() => {
   mocks.chooseFolder.mockResolvedValue(null);
   mocks.copyOriginalFile.mockResolvedValue("river.jpg");
   mocks.copyOriginalPath.mockResolvedValue(undefined);
-  mocks.mediaAssetPath.mockResolvedValue("asset://original.jpg");
+  mocks.openOriginal.mockResolvedValue(undefined);
+  mocks.revealOriginal.mockResolvedValue(undefined);
   mocks.setEmbeddingDimensions.mockResolvedValue({
     embeddingDimensions: 1536,
     previousDimensions: 768,
@@ -185,7 +244,7 @@ describe("Recall workspace", () => {
 
     render(<HomePage />, { wrapper: wrapper() });
 
-    expect(screen.queryByRole("dialog", { name: CONNECT_GEMINI })).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
 
     act(() => {
       resolveStatus({
@@ -198,12 +257,10 @@ describe("Recall workspace", () => {
       });
     });
 
-    await waitFor(() =>
-      expect(screen.queryByRole("dialog", { name: CONNECT_GEMINI })).toBeNull()
-    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  it("shows the mandatory setup disclosure when credentials are missing", async () => {
+  it("allows local cataloging when credentials are missing", async () => {
     mocks.status.mockResolvedValue({
       credentialStatus: "missing",
       embeddingDimensionOptions: [768, 1536, 3072],
@@ -214,9 +271,9 @@ describe("Recall workspace", () => {
     });
     render(<HomePage />, { wrapper: wrapper() });
     expect(
-      await screen.findByRole("dialog", { name: CONNECT_GEMINI })
-    ).toBeVisible();
-    expect(screen.getByText(DISCLOSURE)).toBeVisible();
+      await screen.findByRole("button", { name: ADD_FOLDER })
+    ).toBeEnabled();
+    expect(screen.getByRole("textbox", { name: SEARCH_MEDIA })).toBeDisabled();
   });
 
   it("persists the selected embedding dimension", async () => {
@@ -284,6 +341,25 @@ describe("Recall workspace", () => {
     fireEvent.click(screen.getByRole("button", { name: CANCEL_INDEXING }));
     await waitFor(() =>
       expect(mocks.cancelOperation).toHaveBeenCalledWith(operation.id)
+    );
+  });
+
+  it("lists diagnosed issues and retries only the selected failures", async () => {
+    mocks.sources.mockResolvedValue([source]);
+    mocks.failures.mockResolvedValue([emptyFileFailure]);
+    render(<HomePage />, { wrapper: wrapper() });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Issues" }));
+    expect(
+      await screen.findByRole("heading", { name: "Issues" })
+    ).toBeVisible();
+    expect(screen.getByText("Empty file")).toBeVisible();
+    expect(screen.getByText(FAILURE_ATTEMPTS)).toBeVisible();
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select river.jpg" }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry selected" }));
+    await waitFor(() =>
+      expect(mocks.retryFailures).toHaveBeenCalledWith([emptyFileFailure.id])
     );
   });
 
@@ -356,7 +432,8 @@ describe("Recall workspace", () => {
       undefined,
       undefined,
       1,
-      100
+      100,
+      undefined
     );
   });
 
@@ -400,7 +477,7 @@ describe("Recall workspace", () => {
     expect(screen.getByText("Gemini test failure")).toBeVisible();
   });
 
-  it("shows semantic results and opens the original-media viewer", async () => {
+  it("shows semantic results and opens the original externally", async () => {
     mocks.media.mockResolvedValue({
       items: [item, secondItem],
       limit: 500,
@@ -429,14 +506,10 @@ describe("Recall workspace", () => {
     fireEvent.submit(search.closest("form") as HTMLFormElement);
     expect(await screen.findByText("2 semantic matches")).toBeVisible();
     fireEvent.doubleClick(screen.getByRole("button", { name: RIVER_FILE }));
-    expect(
-      await screen.findByRole("dialog", { name: "river.jpg" })
-    ).toBeVisible();
-    expect(mocks.mediaAssetPath).toHaveBeenCalledWith(item.id);
-    fireEvent.click(screen.getByRole("button", { name: "Next media" }));
-    expect(
-      await screen.findByRole("dialog", { name: "forest.jpg" })
-    ).toBeVisible();
+    await waitFor(() =>
+      expect(mocks.openOriginal).toHaveBeenCalledWith(item.id)
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("types from a selected card, submits explicitly, and enters results", async () => {
@@ -458,11 +531,11 @@ describe("Recall workspace", () => {
 
     fireEvent.keyDown(search, { key: "Enter" });
     await waitFor(() =>
-      expect(mocks.search).toHaveBeenCalledWith("g", undefined)
+      expect(mocks.search).toHaveBeenCalledWith("g", undefined, undefined)
     );
   });
 
-  it("selects on click, previews on Enter, and copies only outside editors", async () => {
+  it("selects on click, inspects, opens on Enter, and copies only outside editors", async () => {
     mocks.media.mockResolvedValue({
       items: [item],
       limit: 500,
@@ -470,21 +543,23 @@ describe("Recall workspace", () => {
       total: 1,
     });
     render(<HomePage />, { wrapper: wrapper() });
+    const shell = screen.getByRole("main");
+    const shellClass = shell.className;
     const card = await screen.findByRole("button", { name: RIVER_FILE });
     fireEvent.click(card);
-    expect(screen.queryByRole("dialog", { name: "river.jpg" })).toBeNull();
+    expect(
+      screen.getByRole("complementary", { name: "river.jpg inspector" })
+    ).toBeVisible();
+    expect(shell.className).toBe(shellClass);
 
     card.focus();
     fireEvent.keyDown(card, { key: "c", ctrlKey: true });
     await waitFor(() => expect(mocks.copyOriginalFile).toHaveBeenCalledOnce());
     fireEvent.keyDown(card, { key: "Enter" });
-    expect(
-      await screen.findByRole("dialog", { name: "river.jpg" })
-    ).toBeVisible();
-
-    fireEvent.keyDown(screen.getByRole("button", { name: "Close viewer" }), {
-      key: "Escape",
-    });
+    await waitFor(() =>
+      expect(mocks.openOriginal).toHaveBeenCalledWith(item.id)
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
     const search = screen.getByRole("textbox", { name: SEARCH_MEDIA });
     search.focus();
     fireEvent.keyDown(search, { key: "c", ctrlKey: true });

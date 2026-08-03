@@ -31,6 +31,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rusqlite = { version = "0.32", features = ["bundled", "chrono"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 # Retained only to migrate prototype v1 vec0 tables into sqlite-vector BLOB tables.
 sqlite-vec = "0.1.9"
 tauri = { version = "2.10.3", features = ["protocol-asset"] }

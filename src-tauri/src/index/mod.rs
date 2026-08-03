@@ -5,6 +5,7 @@ use std::{
     time::Instant,
 };
 
+use async_trait::async_trait;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -14,9 +15,8 @@ use uuid::Uuid;
 use crate::{
     catalog::{CatalogAnalysis, CatalogRepository, EmbeddingUnitInput},
     config::{
-        ASYNC_BATCH_INTERACTIVE_PREFIX, ASYNC_BATCH_MIN_ASSETS, ASYNC_JSONL_MIN_REQUESTS,
-        ASYNC_METADATA_BATCH_REQUESTS, MAX_CONCURRENT_INDEX_ITEMS,
-        MAX_CONCURRENT_MEDIA_PREPARATIONS,
+        media_preparation_concurrency, ASYNC_BATCH_INTERACTIVE_PREFIX, ASYNC_BATCH_MIN_ASSETS,
+        ASYNC_JSONL_MIN_REQUESTS, ASYNC_METADATA_BATCH_REQUESTS, MAX_CONCURRENT_INDEX_ITEMS,
     },
     domain::{
         EmbeddingKind, EmbeddingTransform, IndexStatus, MediaItem, Operation, OperationStatus,
@@ -24,7 +24,7 @@ use crate::{
     },
     embed::{
         batch::{AsyncMetadataEmbeddingInput, EmbeddingBatchCoordinator},
-        BatchingEmbeddingProvider, CredentialService, EmbeddingProvider,
+        BatchingEmbeddingProvider, CredentialService, Embedding, EmbeddingProvider,
     },
     error::{RecallError, Result},
     media,
@@ -61,13 +61,39 @@ impl IndexingCoordinator {
         &self.catalog
     }
 
+    pub(crate) fn catalog_handle(&self) -> Arc<CatalogRepository> {
+        self.catalog.clone()
+    }
+
     pub async fn start(self: &Arc<Self>, app: AppHandle, source_id: Uuid) -> Result<Operation> {
+        if let Some(operation) = self.catalog.active_operation_for_source(source_id)? {
+            self.catalog.request_index_follow_up(operation.id)?;
+            return Ok(operation);
+        }
         let source = self.catalog.get_source(source_id)?;
+        if self.catalog.lane_paused("local")? {
+            return Err(RecallError::InvalidInput("Local indexing is paused".into()));
+        }
+        if source.indexing_paused {
+            return Err(RecallError::InvalidInput(
+                "Indexing is paused for this source".into(),
+            ));
+        }
+        self.catalog.retire_queued_index_jobs(source_id)?;
         let direct_provider: Arc<dyn EmbeddingProvider> =
-            Arc::new(self.credentials.provider().await?);
+            if self.catalog.lane_paused("embedding")? {
+                Arc::new(DeferredEmbeddingProvider)
+            } else {
+                match self.credentials.provider().await {
+                    Ok(provider) => Arc::new(provider),
+                    Err(RecallError::Authentication(_)) => Arc::new(DeferredEmbeddingProvider),
+                    Err(error) => return Err(error),
+                }
+            };
         let provider: Arc<dyn EmbeddingProvider> =
             Arc::new(BatchingEmbeddingProvider::new(direct_provider));
         let operation = self.catalog.create_operation(source_id, "scan")?;
+        self.catalog.begin_index_job(operation.id, source_id)?;
         tracing::info!(
             operation_id = %operation.id,
             source_id = %source_id,
@@ -118,6 +144,10 @@ impl IndexingCoordinator {
                     elapsed_ms = operation_started.elapsed().as_millis(),
                     "index operation task finished"
                 );
+            }
+            if let Err(error) = coordinator.catalog.sync_index_job(operation_id) {
+                tracing::warn!(operation_id = %operation_id, error = %error,
+                    "could not persist final indexing job state");
             }
             coordinator
                 .cancellations
@@ -203,6 +233,7 @@ impl IndexingCoordinator {
             &unchanged_candidates,
             media::EMBEDDING_STRATEGY_VERSION,
         )?;
+        let terminal_failure_paths = self.catalog.terminal_failure_paths(source.id)?;
         let skipped_count = skipped_paths.len();
         if skipped_count > 0 {
             let current_path = discovered.candidates.iter().rev().find_map(|candidate| {
@@ -234,7 +265,13 @@ impl IndexingCoordinator {
         let mut workers = JoinSet::new();
         let mut operation_canceled = false;
         let mut deferred_metadata = Vec::new();
-        let preparation = Arc::new(Semaphore::new(MAX_CONCURRENT_MEDIA_PREPARATIONS));
+        let preparation_workers = media_preparation_concurrency();
+        tracing::info!(
+            operation_id = %operation_id,
+            preparation_workers,
+            "media preparation concurrency configured"
+        );
+        let preparation = Arc::new(Semaphore::new(preparation_workers));
 
         while !candidates_exhausted || !workers.is_empty() {
             while !candidates_exhausted
@@ -257,12 +294,46 @@ impl IndexingCoordinator {
                 if skipped_paths.contains(&candidate.relative_path) {
                     continue;
                 }
+                if !self
+                    .catalog
+                    .path_in_scope(source.id, &candidate.relative_path)?
+                {
+                    self.catalog.mark_excluded_seen(
+                        source.id,
+                        &candidate.relative_path,
+                        scan_generation,
+                    )?;
+                    let progress = self.catalog.advance_operation(
+                        operation_id,
+                        Some(&candidate.relative_path),
+                        false,
+                    )?;
+                    let _ = app.emit("operation://progress", progress);
+                    continue;
+                }
                 let relative_path = candidate.relative_path.clone();
                 let item = self.catalog.upsert_discovered_for_scan(
                     source.id,
                     &candidate,
                     Some(scan_generation),
                 )?;
+                if candidate.fingerprint_unchanged
+                    && terminal_failure_paths.contains(&candidate.relative_path)
+                {
+                    tracing::debug!(
+                        operation_id = %operation_id,
+                        media_id = %item.id,
+                        diagnostic = "terminal_failure_unchanged",
+                        "unchanged terminal failure skipped"
+                    );
+                    let progress = self.catalog.advance_operation(
+                        operation_id,
+                        Some(&relative_path),
+                        false,
+                    )?;
+                    let _ = app.emit("operation://progress", progress);
+                    continue;
+                }
                 if item.index_status == IndexStatus::Ready {
                     tracing::debug!(
                         operation_id = %operation_id,
@@ -276,6 +347,30 @@ impl IndexingCoordinator {
                         Some(&relative_path),
                         false,
                     )?;
+                    let _ = app.emit("operation://progress", progress);
+                    continue;
+                }
+                if candidate.file_size == 0 {
+                    const EMPTY_FILE_MESSAGE: &str = "File is empty (0 bytes)";
+                    self.catalog.record_index_failure(
+                        source.id,
+                        Some(item.id),
+                        Some(&relative_path),
+                        "local",
+                        "unreadable_file",
+                        "empty_file",
+                        false,
+                        EMPTY_FILE_MESSAGE,
+                    )?;
+                    self.catalog.set_status(
+                        item.id,
+                        IndexStatus::Failed,
+                        Some(EMPTY_FILE_MESSAGE),
+                    )?;
+                    let _ = app.emit("catalog://asset-updated", item.id);
+                    let progress =
+                        self.catalog
+                            .advance_operation(operation_id, Some(&relative_path), true)?;
                     let _ = app.emit("operation://progress", progress);
                     continue;
                 }
@@ -391,6 +486,27 @@ impl IndexingCoordinator {
                     continue;
                 }
                 tracing::warn!(media_id = %item.id, error = %error, "media indexing failed");
+                let (category, diagnostic_code, retryable) = failure_classification(&error);
+                self.catalog.record_index_failure(
+                    source.id,
+                    Some(item.id),
+                    Some(&relative_path),
+                    if matches!(
+                        error,
+                        RecallError::Embedding(_)
+                            | RecallError::Authentication(_)
+                            | RecallError::Quota(_)
+                            | RecallError::Network(_)
+                    ) {
+                        "embedding"
+                    } else {
+                        "local"
+                    },
+                    category,
+                    diagnostic_code,
+                    retryable,
+                    &error.public_message(),
+                )?;
                 let (has_content, has_metadata) = self.catalog.embedding_presence(item.row_id)?;
                 let status = if has_content || has_metadata {
                     IndexStatus::Partial
@@ -400,9 +516,13 @@ impl IndexingCoordinator {
                 self.catalog
                     .set_status(item.id, status, Some(&error.public_message()))?;
             } else if let Ok(Some(request)) = result {
+                self.catalog
+                    .resolve_failures_for_media(item.id, Some("local"), "file_changed")?;
                 deferred_metadata.push(request);
                 let _ = app.emit("catalog://asset-updated", item.id);
             } else {
+                self.catalog
+                    .resolve_failures_for_media(item.id, None, "indexed")?;
                 let _ = app.emit("catalog://item-ready", item.id);
                 let _ = app.emit("catalog://asset-updated", item.id);
             }
@@ -468,6 +588,46 @@ impl IndexingCoordinator {
             "source scan completed"
         );
         Ok(())
+    }
+}
+
+struct DeferredEmbeddingProvider;
+
+#[async_trait]
+impl EmbeddingProvider for DeferredEmbeddingProvider {
+    async fn embed_query(&self, _query: &str) -> Result<Embedding> {
+        Err(missing_credentials())
+    }
+
+    async fn embed_metadata(&self, _title: &str, _document: &str) -> Result<Embedding> {
+        Err(missing_credentials())
+    }
+
+    async fn embed_media(&self, _path: &Path, _mime_type: &str, _title: &str) -> Result<Embedding> {
+        Err(missing_credentials())
+    }
+}
+
+fn missing_credentials() -> RecallError {
+    RecallError::Authentication(
+        "Gemini credentials are not configured; embeddings remain pending".into(),
+    )
+}
+
+fn failure_classification(error: &RecallError) -> (&'static str, &'static str, bool) {
+    match error {
+        RecallError::Authentication(_) => ("provider", "credentials_missing", false),
+        RecallError::Quota(_) => ("provider", "quota_exceeded", true),
+        RecallError::Embedding(_) => ("provider", "provider_error", true),
+        RecallError::Network(_) => ("provider", "network_error", true),
+        RecallError::UnsupportedMedia(message) if message.contains("FFmpeg") => {
+            ("runtime", "runtime_unavailable", false)
+        }
+        RecallError::UnsupportedMedia(_) => ("unsupported_format", "unsupported_format", false),
+        RecallError::Thumbnail(_) => ("unreadable_file", "decode_failed", false),
+        RecallError::Metadata(_) => ("unreadable_file", "metadata_unreadable", true),
+        RecallError::Filesystem(_) => ("filesystem", "filesystem_error", true),
+        _ => ("runtime", "runtime_error", true),
     }
 }
 
@@ -653,7 +813,9 @@ async fn process_item_content(
         let content = match content_result {
             Ok(content) => content,
             Err(error) => {
-                catalog.mark_embedding_unit_failed(unit_row_id, &error.public_message())?;
+                if !matches!(error, RecallError::Authentication(_)) {
+                    catalog.mark_embedding_unit_failed(unit_row_id, &error.public_message())?;
+                }
                 cleanup_embedding_derivative(&analysis);
                 return Err(error);
             }
@@ -794,8 +956,12 @@ async fn embed_item_metadata(
         let metadata = match metadata_result {
             Ok(metadata) => metadata,
             Err(error) => {
-                catalog
-                    .mark_embedding_unit_failed(metadata_unit_row_id, &error.public_message())?;
+                if !matches!(error, RecallError::Authentication(_)) {
+                    catalog.mark_embedding_unit_failed(
+                        metadata_unit_row_id,
+                        &error.public_message(),
+                    )?;
+                }
                 return Err(error);
             }
         };
@@ -864,6 +1030,9 @@ fn metadata_document(
         format!("source format {}", item.source_format),
         format!("original MIME {}", item.mime_type),
     ];
+    if !item.user_note.is_empty() {
+        fields.insert(0, format!("User note: {}", item.user_note));
+    }
     if let Some(frame_count) = item.frame_count {
         fields.push(format!("frame count {frame_count}"));
     }
@@ -1025,6 +1194,9 @@ mod tests {
             availability: crate::domain::SourceAvailability::Online,
             last_reconciled_at: None,
             last_monitor_error: None,
+            watch_active: true,
+            indexing_paused: false,
+            indexing_priority: 0,
         };
         let item = MediaItem {
             row_id: 1,
@@ -1070,6 +1242,11 @@ mod tests {
             availability: crate::domain::MediaAvailability::Available,
             missing_since: None,
             content_revision: 1,
+            in_scope: true,
+            user_note: String::new(),
+            note_revision: 0,
+            note_updated_at: None,
+            note_embedding_state: crate::domain::NoteEmbeddingState::Current,
         };
         assert_eq!(
             metadata_document(&item, &source, Some(4000), Some(3000)),
@@ -1180,6 +1357,18 @@ mod tests {
         assert_eq!(
             catalog.get_media(item.id).unwrap().index_status,
             IndexStatus::Pending
+        );
+    }
+
+    #[test]
+    fn decode_failures_are_terminal_unreadable_issues() {
+        assert_eq!(
+            failure_classification(&RecallError::Thumbnail("unexpected end of file".into())),
+            ("unreadable_file", "decode_failed", false)
+        );
+        assert_eq!(
+            failure_classification(&RecallError::Filesystem(std::io::Error::other("offline",))),
+            ("filesystem", "filesystem_error", true)
         );
     }
 }

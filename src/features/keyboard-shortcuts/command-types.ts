@@ -2,7 +2,6 @@ export type KeyboardScope =
   | "mandatory-setup"
   | "settings"
   | "confirmation"
-  | "viewer"
   | "workspace";
 
 export type CommandId =

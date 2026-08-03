@@ -87,7 +87,6 @@ interface KeyboardRouterOptions {
   enabled: boolean;
   gridRef: RefObject<HTMLUListElement | null>;
   items: MediaSummary[];
-  navigateViewer: (direction: -1 | 1) => void;
   onCloseScope: () => void;
   openOriginal: (id: string) => void;
   openPreview: (item: MediaSummary) => void;
@@ -206,7 +205,7 @@ export function useKeyboardRouter(options: KeyboardRouterOptions) {
         }
         return;
       }
-      if (current.scope !== "workspace" && current.scope !== "viewer") {
+      if (current.scope !== "workspace") {
         return;
       }
       if (isMediaControl(event.target)) {
@@ -234,35 +233,6 @@ export function useKeyboardRouter(options: KeyboardRouterOptions) {
         event.preventDefault();
         if (!event.repeat) {
           (mod ? current.openOriginal : current.revealOriginal)(selected.id);
-        }
-        return;
-      }
-      if (current.scope === "viewer") {
-        if (
-          !editable &&
-          (event.key === "ArrowLeft" || event.key === "ArrowRight")
-        ) {
-          event.preventDefault();
-          current.navigateViewer(event.key === "ArrowLeft" ? -1 : 1);
-        } else if (
-          !editable &&
-          event.key === " " &&
-          !(
-            event.target instanceof HTMLElement &&
-            event.target.closest("button")
-          )
-        ) {
-          const media = document.querySelector<HTMLMediaElement>(
-            ".viewer-stage audio, .viewer-stage video"
-          );
-          if (media) {
-            event.preventDefault();
-            if (media.paused) {
-              media.play().catch(() => undefined);
-            } else {
-              media.pause();
-            }
-          }
         }
         return;
       }
@@ -335,7 +305,11 @@ export function useKeyboardRouter(options: KeyboardRouterOptions) {
           cancelPending();
           event.preventDefault();
           if (!event.repeat) {
-            current.openPreview(selected);
+            if (event.key === "Enter") {
+              current.openOriginal(selected.id);
+            } else {
+              current.openPreview(selected);
+            }
           }
           return;
         }

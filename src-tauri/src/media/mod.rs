@@ -15,7 +15,8 @@ use image::{
     AnimationDecoder, DynamicImage, GenericImageView, ImageReader,
 };
 use nom_exif::{ExifTag, TrackInfoTag};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
@@ -32,6 +33,8 @@ pub struct MediaRuntimeInfo {
     pub version: Option<String>,
     pub license: Option<String>,
     pub origin: Option<&'static str>,
+    pub failed_component: Option<String>,
+    pub reinstall_required: bool,
 }
 
 pub struct MediaAnalysis {
@@ -1233,6 +1236,8 @@ pub fn media_runtime_info(
             version: None,
             license: None,
             origin: None,
+            failed_component: Some("FFmpeg".into()),
+            reinstall_required: cfg!(target_os = "windows") && resource_directory.is_some(),
         };
     };
     let output = Command::new(ffmpeg_path)
@@ -1244,19 +1249,100 @@ pub fn media_runtime_info(
     let description = output
         .as_ref()
         .map(|output| String::from_utf8_lossy(&output.stdout));
+    let version = description.as_deref().and_then(ffmpeg_version);
+    let ffprobe = ffmpeg_path.with_file_name(if cfg!(target_os = "windows") {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
+    });
+    let probe_output = Command::new(&ffprobe)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success());
+    let probe_version = probe_output
+        .as_ref()
+        .map(|output| String::from_utf8_lossy(&output.stdout))
+        .as_deref()
+        .and_then(tool_version);
+    let mut failed_component = if output.is_none() {
+        Some("FFmpeg".into())
+    } else if probe_output.is_none() {
+        Some("FFprobe".into())
+    } else if version != probe_version {
+        Some("FFmpeg/FFprobe version mismatch".into())
+    } else {
+        None
+    };
+    if failed_component.is_none() && ffmpeg_origin(ffmpeg_path, resource_directory) == "bundled" {
+        failed_component = verify_packaged_runtime(
+            ffmpeg_path,
+            &ffprobe,
+            version.as_deref(),
+            resource_directory,
+        )
+        .err();
+    }
     MediaRuntimeInfo {
-        available: true,
-        version: description.as_deref().and_then(ffmpeg_version),
+        available: failed_component.is_none(),
+        version,
         license: description.as_deref().and_then(ffmpeg_license),
         origin: Some(ffmpeg_origin(ffmpeg_path, resource_directory)),
+        reinstall_required: failed_component.is_some()
+            && cfg!(target_os = "windows")
+            && resource_directory.is_some(),
+        failed_component,
     }
 }
 
+#[derive(Deserialize)]
+struct PackagedRuntimeManifest {
+    version: String,
+    files: std::collections::HashMap<String, String>,
+}
+
+fn verify_packaged_runtime(
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    version: Option<&str>,
+    resource_directory: Option<&Path>,
+) -> std::result::Result<(), String> {
+    let manifest_path = resource_directory
+        .ok_or_else(|| "FFmpeg runtime manifest".to_string())?
+        .join("licenses")
+        .join("FFMPEG-PROVENANCE.json");
+    let manifest: PackagedRuntimeManifest = serde_json::from_slice(
+        &std::fs::read(&manifest_path).map_err(|_| "FFmpeg runtime manifest".to_string())?,
+    )
+    .map_err(|_| "FFmpeg runtime manifest".to_string())?;
+    if version != Some(manifest.version.as_str()) {
+        return Err("FFmpeg runtime manifest version".into());
+    }
+    for (name, path) in [("ffmpeg.exe", ffmpeg), ("ffprobe.exe", ffprobe)] {
+        let expected = manifest
+            .files
+            .get(name)
+            .ok_or_else(|| format!("{name} manifest hash"))?;
+        let bytes = std::fs::read(path).map_err(|_| name.to_string())?;
+        let actual = format!("{:x}", Sha256::digest(bytes));
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!("{name} checksum"));
+        }
+    }
+    Ok(())
+}
+
 fn ffmpeg_version(description: &str) -> Option<String> {
+    tool_version(description)
+}
+
+fn tool_version(description: &str) -> Option<String> {
     description
         .lines()
         .next()?
-        .strip_prefix("ffmpeg version ")?
+        .split_once(" version ")?
+        .1
         .split_whitespace()
         .next()
         .map(str::to_string)
@@ -2100,6 +2186,11 @@ mod tests {
         let output_path = std::env::var_os("RECALL_MEDIA_BENCHMARK_OUTPUT")
             .map(PathBuf::from)
             .expect("RECALL_MEDIA_BENCHMARK_OUTPUT must be set");
+        let workers = std::env::var("RECALL_BENCHMARK_WORKERS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or_else(crate::config::media_preparation_concurrency);
         let ffmpeg = resolve_ffmpeg(None);
         let candidates = std::fs::read_dir(&fixture_root)
             .unwrap()
@@ -2143,7 +2234,7 @@ mod tests {
         let concurrent_output = tempfile::tempdir().unwrap();
         let concurrent_started = std::time::Instant::now();
         std::thread::scope(|scope| {
-            for chunk in candidates.chunks(candidates.len().div_ceil(4)) {
+            for chunk in candidates.chunks(candidates.len().div_ceil(workers)) {
                 let output = concurrent_output.path();
                 let ffmpeg = ffmpeg.as_deref();
                 scope.spawn(move || {
@@ -2169,7 +2260,7 @@ mod tests {
             "fixtureCount": candidates.len(),
             "modalityCounts": modality_counts,
             "embeddingInputCount": embedding_inputs,
-            "workers": 4,
+            "workers": workers,
             "sequentialMs": sequential_ms,
             "concurrentMs": concurrent_ms,
             "speedup": sequential_ms / concurrent_ms,

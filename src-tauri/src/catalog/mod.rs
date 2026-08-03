@@ -13,9 +13,11 @@ use crate::{
     config::{MODEL_ID, PROMPT_VERSION, VECTOR_RERANK_MULTIPLIER},
     database::Database,
     domain::{
-        EmbeddingCoverage, EmbeddingKind, EmbeddingTransform, EmbeddingUnitSummary, IndexStatus,
-        MediaAvailability, MediaIndexingDetail, MediaItem, MediaSummary, MediaType, Operation,
-        OperationStatus, Page, Source, SourceAvailability, VisualKind,
+        EmbeddingCoverage, EmbeddingKind, EmbeddingTransform, EmbeddingUnitSummary, FolderGroup,
+        FolderReference, IndexFailure, IndexStatus, MediaAvailability, MediaIndexingDetail,
+        MediaItem, MediaSummary, MediaType, NoteEmbeddingState, Operation, OperationStatus, Page,
+        QueueLaneSnapshot, QueueSnapshot, RulePreview, Source, SourceAvailability, SourceIndexRule,
+        SourceRuleAction, VisualKind,
     },
     embed::batch::{
         EmbeddingBatchItem, EmbeddingBatchItemInput, EmbeddingBatchJob, EmbeddingBatchMode,
@@ -226,6 +228,9 @@ impl CatalogRepository {
             availability: SourceAvailability::Online,
             last_reconciled_at: None,
             last_monitor_error: None,
+            watch_active: false,
+            indexing_paused: false,
+            indexing_priority: 0,
         };
         let connection = self.database.connect()?;
         connection
@@ -253,7 +258,8 @@ impl CatalogRepository {
         let connection = self.database.connect()?;
         let mut statement = connection.prepare(
             "SELECT id, name, root_path, created_at, last_scanned_at, availability,
-                    last_reconciled_at, last_monitor_error
+                    last_reconciled_at, last_monitor_error, watch_active, indexing_paused,
+                    indexing_priority
              FROM sources ORDER BY created_at",
         )?;
         let rows = statement.query_map([], row_to_source)?;
@@ -266,7 +272,8 @@ impl CatalogRepository {
         connection
             .query_row(
                 "SELECT id, name, root_path, created_at, last_scanned_at, availability,
-                        last_reconciled_at, last_monitor_error
+                        last_reconciled_at, last_monitor_error, watch_active, indexing_paused,
+                        indexing_priority
                  FROM sources WHERE id = ?1",
                 [id.to_string()],
                 row_to_source,
@@ -526,6 +533,42 @@ impl CatalogRepository {
         )
     }
 
+    pub fn list_media_scoped(
+        &self,
+        source_id: Option<Uuid>,
+        group_id: Option<Uuid>,
+        media_type: Option<MediaType>,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Page<MediaSummary>> {
+        let Some(group_id) = group_id else {
+            return self.list_media(source_id, media_type, offset, limit);
+        };
+        let group = self.get_folder_group(group_id)?;
+        let all = self.list_media(source_id, media_type, 0, 100_000)?;
+        let items = all
+            .items
+            .into_iter()
+            .filter(|item| {
+                group.folders.iter().any(|folder| {
+                    folder.source_id == item.source_id
+                        && path_is_within(&item.relative_path, &folder.relative_folder)
+                })
+            })
+            .collect::<Vec<_>>();
+        let total = items.len() as u64;
+        Ok(Page {
+            items: items
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .collect(),
+            total,
+            offset,
+            limit,
+        })
+    }
+
     pub fn list_missing_media(
         &self,
         source_id: Option<Uuid>,
@@ -556,7 +599,7 @@ impl CatalogRepository {
         let availability = availability.as_str();
         let total = connection.query_row(
             "SELECT COUNT(*) FROM media_items
-             WHERE availability = ?3
+             WHERE availability = ?3 AND in_scope = 1
                AND (?1 IS NULL OR source_id = ?1) AND (?2 IS NULL OR media_type = ?2)",
             params![source, kind, availability],
             |row| row.get::<_, u64>(0),
@@ -566,9 +609,10 @@ impl CatalogRepository {
                     source_format, visual_kind, frame_count, captured_at, width, height,
                     duration_seconds, title, artist, album, thumbnail_path, preview_path, embedding_mime_type,
                     embedding_transform, embedding_duration_seconds, embedding_truncated,
-                    index_status, index_error, availability, missing_since
+                    index_status, index_error, availability, missing_since, in_scope, user_note,
+                    note_embedding_state
              FROM media_items
-             WHERE availability = ?5
+             WHERE availability = ?5 AND in_scope = 1
                AND (?1 IS NULL OR source_id = ?1) AND (?2 IS NULL OR media_type = ?2)
              ORDER BY COALESCE(captured_at, modified_at) DESC, filename
              LIMIT ?3 OFFSET ?4",
@@ -596,7 +640,8 @@ impl CatalogRepository {
                         track_number, disc_number, year, audio_codec, sample_rate, channel_count,
                         bit_rate, thumbnail_path, preview_path, embedding_mime_type,
                         embedding_transform, embedding_duration_seconds, embedding_truncated,
-                        index_status, index_error, availability, missing_since, content_revision
+                        index_status, index_error, availability, missing_since, content_revision,
+                        in_scope, user_note, note_revision, note_updated_at, note_embedding_state
                  FROM media_items WHERE id = ?1",
                 [id.to_string()],
                 row_to_media_item,
@@ -1079,7 +1124,7 @@ impl CatalogRepository {
              ON CONFLICT(media_row_id, kind, representation, source_role, ordinal, strategy_version)
              DO UPDATE SET modality = excluded.modality, scope = excluded.scope,
                 start_ms = excluded.start_ms, end_ms = excluded.end_ms,
-                input_mime_type = excluded.input_mime_type, input_hash = excluded.input_hash,
+                input_mime_type = excluded.input_mime_type,
                 transform = excluded.transform, status = 'pending', last_error = NULL,
                 updated_at = excluded.updated_at",
             params![id.to_string(), media_row_id, input.kind.as_str(), input.representation,
@@ -1093,14 +1138,6 @@ impl CatalogRepository {
              AND representation = ?3 AND source_role = ?4 AND ordinal = ?5 AND strategy_version = ?6",
             params![media_row_id, input.kind.as_str(), input.representation, input.source_role,
                 input.ordinal, input.strategy_version], |row| row.get(0))?;
-        transaction.execute(
-            "DELETE FROM embeddings WHERE unit_row_id = ?1",
-            [unit_row_id],
-        )?;
-        transaction.execute(
-            "UPDATE vector_index_state SET dirty = 1, updated_at = ?1 WHERE kind = ?2",
-            params![Utc::now().to_rfc3339(), input.kind.as_str()],
-        )?;
         transaction.commit()?;
         Ok((unit_row_id, false))
     }
@@ -1164,12 +1201,20 @@ impl CatalogRepository {
     }
 
     pub fn mark_embedding_unit_failed(&self, unit_row_id: i64, error: &str) -> Result<()> {
-        let connection = self.database.connect()?;
-        connection.execute(
+        let mut connection = self.database.connect()?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
             "UPDATE embedding_units SET status = 'failed', attempt_count = attempt_count + 1,
              last_error = ?2, updated_at = ?3 WHERE row_id = ?1",
             params![unit_row_id, error, Utc::now().to_rfc3339()],
         )?;
+        transaction.execute(
+            "UPDATE media_items SET note_embedding_state = 'failed'
+             WHERE row_id = (SELECT media_row_id FROM embedding_units
+                             WHERE row_id = ?1 AND kind = 'metadata')",
+            [unit_row_id],
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -1253,9 +1298,16 @@ impl CatalogRepository {
         )?;
         transaction.execute(
             "UPDATE embedding_units SET status = 'ready', attempt_count = attempt_count + 1,
-             last_error = NULL, updated_at = ?2 WHERE row_id = ?1",
-            params![unit_row_id, Utc::now().to_rfc3339()],
+             input_hash = ?3, last_error = NULL, updated_at = ?2 WHERE row_id = ?1",
+            params![unit_row_id, Utc::now().to_rfc3339(), input_hash],
         )?;
+        if kind == EmbeddingKind::Metadata {
+            transaction.execute(
+                "UPDATE media_items SET note_embedding_state = 'current'
+                 WHERE row_id = (SELECT media_row_id FROM embedding_units WHERE row_id = ?1)",
+                [unit_row_id],
+            )?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -1685,8 +1737,9 @@ impl CatalogRepository {
                     source_format, visual_kind, frame_count, captured_at, width, height,
                     duration_seconds, title, artist, album, thumbnail_path, preview_path, embedding_mime_type,
                     embedding_transform, embedding_duration_seconds, embedding_truncated,
-                    index_status, index_error, availability, missing_since
-             FROM media_items WHERE row_id = ?1 AND availability = 'available'",
+                    index_status, index_error, availability, missing_since, in_scope, user_note,
+                    note_embedding_state
+             FROM media_items WHERE row_id = ?1 AND availability = 'available' AND in_scope = 1",
         )?;
         row_ids
             .iter()
@@ -1704,7 +1757,7 @@ impl CatalogRepository {
         let connection = self.database.connect()?;
         let sources = connection.query_row("SELECT COUNT(*) FROM sources", [], |row| row.get(0))?;
         let media = connection.query_row(
-            "SELECT COUNT(*) FROM media_items WHERE availability = 'available'",
+            "SELECT COUNT(*) FROM media_items WHERE availability = 'available' AND in_scope = 1",
             [],
             |row| row.get(0),
         )?;
@@ -1716,7 +1769,8 @@ impl CatalogRepository {
         connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM media_items
-                               WHERE availability = 'available' AND index_status != 'ready')",
+                               WHERE availability = 'available' AND in_scope = 1
+                                 AND index_status != 'ready')",
                 [],
                 |row| row.get(0),
             )
@@ -1780,6 +1834,18 @@ impl CatalogRepository {
                         missing_since = COALESCE(missing_since, ?3), updated_at = ?3
                  WHERE source_id = ?1 AND availability = 'available'
                    AND last_seen_generation < ?2",
+                params![id.to_string(), generation, now],
+            )?;
+            transaction.execute(
+                "UPDATE index_failures
+                    SET resolved_at = ?3, resolution = 'file_removed',
+                        retry_requested_at = NULL
+                  WHERE source_id = ?1 AND resolved_at IS NULL
+                    AND media_id IN (
+                        SELECT id FROM media_items
+                         WHERE source_id = ?1 AND availability = 'missing'
+                           AND last_seen_generation < ?2
+                    )",
                 params![id.to_string(), generation, now],
             )?;
             transaction.execute(
@@ -1923,6 +1989,839 @@ impl CatalogRepository {
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
+
+    pub fn active_operation_for_source(&self, source_id: Uuid) -> Result<Option<Operation>> {
+        let connection = self.database.connect()?;
+        connection
+            .query_row(
+                "SELECT id, kind, source_id, status, total_items, completed_items, failed_items,
+                        current_path, started_at, finished_at, error
+                 FROM operations WHERE source_id = ?1 AND status = 'running'",
+                [source_id.to_string()],
+                row_to_operation,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn begin_index_job(&self, operation_id: Uuid, source_id: Uuid) -> Result<()> {
+        let mut connection = self.database.connect()?;
+        let transaction = connection.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let priority = self.get_source(source_id)?.indexing_priority;
+        transaction.execute(
+            "INSERT INTO indexing_jobs(
+                id, source_id, reason, priority, status, created_at, started_at
+             ) VALUES (?1, ?2, 'manual', ?3, 'running', ?4, ?4)",
+            params![
+                operation_id.to_string(),
+                source_id.to_string(),
+                priority,
+                now
+            ],
+        )?;
+        for (lane, stage, status) in [
+            ("local", "discovery", "active"),
+            ("embedding", "provider", "queued"),
+        ] {
+            transaction.execute(
+                "INSERT INTO indexing_work_items(
+                    id, job_id, source_id, lane, stage, status, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    operation_id.to_string(),
+                    source_id.to_string(),
+                    lane,
+                    stage,
+                    status,
+                    now
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn request_index_follow_up(&self, operation_id: Uuid) -> Result<()> {
+        let connection = self.database.connect()?;
+        connection.execute(
+            "UPDATE indexing_jobs SET follow_up_requested = 1 WHERE id = ?1",
+            [operation_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn retire_queued_index_jobs(&self, source_id: Uuid) -> Result<()> {
+        let connection = self.database.connect()?;
+        connection.execute(
+            "UPDATE indexing_jobs SET status = 'canceled', finished_at = ?2
+             WHERE source_id = ?1 AND status = 'queued'",
+            params![source_id.to_string(), Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn sync_index_job(&self, operation_id: Uuid) -> Result<()> {
+        let operation = self.get_operation(operation_id)?;
+        let job_status = match operation.status {
+            OperationStatus::Running => "running",
+            OperationStatus::Completed => "completed",
+            OperationStatus::Canceled => "canceled",
+            OperationStatus::Failed | OperationStatus::Interrupted => "failed",
+        };
+        let item_status = match operation.status {
+            OperationStatus::Running => "active",
+            OperationStatus::Completed => "completed",
+            OperationStatus::Canceled => "canceled",
+            OperationStatus::Failed | OperationStatus::Interrupted => "failed",
+        };
+        let connection = self.database.connect()?;
+        connection.execute(
+            "UPDATE indexing_jobs SET status = ?2, finished_at = CASE
+                    WHEN ?2 = 'running' THEN NULL ELSE ?3 END, error = ?4 WHERE id = ?1",
+            params![
+                operation_id.to_string(),
+                job_status,
+                Utc::now().to_rfc3339(),
+                operation.error
+            ],
+        )?;
+        connection.execute(
+            "UPDATE indexing_work_items SET status = ?2, error = ?3, updated_at = ?4
+             WHERE job_id = ?1",
+            params![
+                operation_id.to_string(),
+                item_status,
+                operation.error,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_media_note(&self, id: Uuid, note: &str) -> Result<MediaItem> {
+        let note = note.trim();
+        if note.chars().count() > 4_000 {
+            return Err(RecallError::InvalidInput(
+                "A media note cannot exceed 4,000 characters".into(),
+            ));
+        }
+        let item = self.get_media(id)?;
+        if item.user_note == note {
+            return Ok(item);
+        }
+        let mut connection = self.database.connect()?;
+        let transaction = connection.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        transaction.execute(
+            "UPDATE media_items SET user_note = ?2, note_revision = note_revision + 1,
+                    note_updated_at = ?3, note_embedding_state = 'pending',
+                    index_status = CASE WHEN index_status = 'ready' THEN 'partial' ELSE index_status END,
+                    updated_at = ?3 WHERE id = ?1",
+            params![id.to_string(), note, now],
+        )?;
+        transaction.execute(
+            "UPDATE embedding_units SET status = 'pending', last_error = NULL, updated_at = ?2
+             WHERE media_row_id = ?1 AND kind = 'metadata'",
+            params![item.row_id, now],
+        )?;
+        transaction.commit()?;
+        self.get_media(id)
+    }
+
+    pub fn create_folder_group(&self, name: &str) -> Result<FolderGroup> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(RecallError::InvalidInput(
+                "Group names must contain 1 to 80 characters".into(),
+            ));
+        }
+        let id = Uuid::new_v4();
+        let now = Utc::now().to_rfc3339();
+        let connection = self.database.connect()?;
+        connection
+            .execute(
+                "INSERT INTO folder_groups(id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
+                params![id.to_string(), name, now],
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::SqliteFailure(ref inner, _)
+                    if inner.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    RecallError::InvalidInput("A group with that name already exists".into())
+                }
+                other => other.into(),
+            })?;
+        self.get_folder_group(id)
+    }
+
+    pub fn rename_folder_group(&self, id: Uuid, name: &str) -> Result<FolderGroup> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(RecallError::InvalidInput(
+                "Group names must contain 1 to 80 characters".into(),
+            ));
+        }
+        let connection = self.database.connect()?;
+        let changed = connection.execute(
+            "UPDATE folder_groups SET name = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id.to_string(), name, Utc::now().to_rfc3339()],
+        )?;
+        if changed == 0 {
+            return Err(RecallError::NotFound(format!("folder group {id}")));
+        }
+        self.get_folder_group(id)
+    }
+
+    pub fn replace_folder_group_folders(
+        &self,
+        id: Uuid,
+        folders: &[FolderReference],
+    ) -> Result<FolderGroup> {
+        self.get_folder_group(id)?;
+        let mut normalized = Vec::with_capacity(folders.len());
+        for folder in folders {
+            let source = self.get_source(folder.source_id)?;
+            normalized.push((
+                folder.source_id,
+                normalize_relative_folder(&source.root_path, &folder.relative_folder)?,
+            ));
+        }
+        let mut connection = self.database.connect()?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "DELETE FROM folder_group_folders WHERE group_id = ?1",
+            [id.to_string()],
+        )?;
+        for (source_id, folder) in normalized {
+            transaction.execute(
+                "INSERT OR IGNORE INTO folder_group_folders(group_id, source_id, relative_folder)
+                 VALUES (?1, ?2, ?3)",
+                params![
+                    id.to_string(),
+                    source_id.to_string(),
+                    folder.to_string_lossy()
+                ],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE folder_groups SET updated_at = ?2 WHERE id = ?1",
+            params![id.to_string(), Utc::now().to_rfc3339()],
+        )?;
+        transaction.commit()?;
+        self.get_folder_group(id)
+    }
+
+    pub fn delete_folder_group(&self, id: Uuid) -> Result<()> {
+        let connection = self.database.connect()?;
+        connection.execute("DELETE FROM folder_groups WHERE id = ?1", [id.to_string()])?;
+        Ok(())
+    }
+
+    pub fn list_folder_groups(&self) -> Result<Vec<FolderGroup>> {
+        let connection = self.database.connect()?;
+        let mut statement =
+            connection.prepare("SELECT id FROM folder_groups ORDER BY name COLLATE NOCASE")?;
+        let ids = statement
+            .query_map([], |row| parse_uuid(row.get(0)?, 0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.into_iter()
+            .map(|id| self.get_folder_group(id))
+            .collect()
+    }
+
+    pub fn get_folder_group(&self, id: Uuid) -> Result<FolderGroup> {
+        let connection = self.database.connect()?;
+        let (name, created_at, updated_at): (String, String, String) = connection
+            .query_row(
+                "SELECT name, created_at, updated_at FROM folder_groups WHERE id = ?1",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| RecallError::NotFound(format!("folder group {id}")))?;
+        let mut statement = connection.prepare(
+            "SELECT source_id, relative_folder FROM folder_group_folders
+             WHERE group_id = ?1 ORDER BY source_id, relative_folder",
+        )?;
+        let folders = statement
+            .query_map([id.to_string()], |row| {
+                Ok(FolderReference {
+                    source_id: parse_uuid(row.get(0)?, 0)?,
+                    relative_folder: PathBuf::from(row.get::<_, String>(1)?),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(FolderGroup {
+            id,
+            name,
+            folders,
+            created_at: parse_utc(created_at, 1)?,
+            updated_at: parse_utc(updated_at, 2)?,
+        })
+    }
+
+    pub fn media_matches_group(&self, media_id: Uuid, group_id: Uuid) -> Result<bool> {
+        let item = self.get_media(media_id)?;
+        Ok(self
+            .get_folder_group(group_id)?
+            .folders
+            .iter()
+            .any(|folder| {
+                folder.source_id == item.source_id
+                    && path_is_within(&item.relative_path, &folder.relative_folder)
+            }))
+    }
+
+    pub fn list_source_rules(&self, source_id: Uuid) -> Result<Vec<SourceIndexRule>> {
+        self.get_source(source_id)?;
+        let connection = self.database.connect()?;
+        let mut statement = connection.prepare(
+            "SELECT id, relative_folder, action FROM source_index_rules
+             WHERE source_id = ?1 ORDER BY length(relative_folder), relative_folder",
+        )?;
+        let rules = statement
+            .query_map([source_id.to_string()], |row| {
+                let action = match row.get::<_, String>(2)?.as_str() {
+                    "include" => SourceRuleAction::Include,
+                    "exclude" => SourceRuleAction::Exclude,
+                    value => {
+                        return Err(conversion_error(
+                            2,
+                            Type::Text,
+                            std::io::Error::other(format!("unknown source rule action: {value}")),
+                        ))
+                    }
+                };
+                Ok(SourceIndexRule {
+                    id: parse_uuid(row.get(0)?, 0)?,
+                    source_id,
+                    relative_folder: PathBuf::from(row.get::<_, String>(1)?),
+                    action,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(RecallError::from)?;
+        Ok(rules)
+    }
+
+    pub fn preview_source_rules(
+        &self,
+        source_id: Uuid,
+        rules: &[(PathBuf, SourceRuleAction)],
+    ) -> Result<RulePreview> {
+        let source = self.get_source(source_id)?;
+        let normalized = normalize_rules(&source.root_path, rules)?;
+        let connection = self.database.connect()?;
+        let mut statement = connection
+            .prepare("SELECT relative_path, in_scope FROM media_items WHERE source_id = ?1")?;
+        let rows = statement
+            .query_map([source_id.to_string()], |row| {
+                Ok((
+                    PathBuf::from(row.get::<_, String>(0)?),
+                    row.get::<_, bool>(1)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let affected = rows
+            .iter()
+            .filter(|(path, current)| rule_includes(path, &normalized) != *current)
+            .count() as u64;
+        let supported = walkdir::WalkDir::new(&source.root_path)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| entry.file_type().is_file())
+            .filter_map(|entry| {
+                entry
+                    .path()
+                    .strip_prefix(&source.root_path)
+                    .ok()
+                    .map(PathBuf::from)
+            })
+            .filter(|path| rule_includes(path, &normalized))
+            .filter(|path| {
+                path.extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(is_known_media_extension)
+            })
+            .count() as u64;
+        Ok(RulePreview {
+            source_id,
+            supported_media_count: supported,
+            indexed_items_affected: affected,
+        })
+    }
+
+    pub fn apply_source_rules(
+        &self,
+        source_id: Uuid,
+        rules: &[(PathBuf, SourceRuleAction)],
+    ) -> Result<Vec<SourceIndexRule>> {
+        let source = self.get_source(source_id)?;
+        let normalized = normalize_rules(&source.root_path, rules)?;
+        let mut connection = self.database.connect()?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "DELETE FROM source_index_rules WHERE source_id = ?1",
+            [source_id.to_string()],
+        )?;
+        let now = Utc::now().to_rfc3339();
+        for (folder, action) in &normalized {
+            transaction.execute(
+                "INSERT INTO source_index_rules(id, source_id, relative_folder, action, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    source_id.to_string(),
+                    folder.to_string_lossy(),
+                    action.as_str(),
+                    now
+                ],
+            )?;
+        }
+        let mut statement = transaction
+            .prepare("SELECT row_id, relative_path FROM media_items WHERE source_id = ?1")?;
+        let media = statement
+            .query_map([source_id.to_string()], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    PathBuf::from(row.get::<_, String>(1)?),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        for (row_id, path) in media {
+            transaction.execute(
+                "UPDATE media_items SET in_scope = ?2, updated_at = ?3 WHERE row_id = ?1",
+                params![row_id, rule_includes(&path, &normalized), now],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE index_failures
+                SET resolved_at = ?2, resolution = 'excluded',
+                    retry_requested_at = NULL
+              WHERE source_id = ?1 AND resolved_at IS NULL
+                AND media_id IN (
+                    SELECT id FROM media_items
+                     WHERE source_id = ?1 AND in_scope = 0
+                )",
+            params![source_id.to_string(), now],
+        )?;
+        transaction.commit()?;
+        self.list_source_rules(source_id)
+    }
+
+    pub fn path_in_scope(&self, source_id: Uuid, path: &Path) -> Result<bool> {
+        let rules = self
+            .list_source_rules(source_id)?
+            .into_iter()
+            .map(|rule| (rule.relative_folder, rule.action))
+            .collect::<Vec<_>>();
+        Ok(rule_includes(path, &rules))
+    }
+
+    pub fn mark_excluded_seen(
+        &self,
+        source_id: Uuid,
+        path: &Path,
+        scan_generation: i64,
+    ) -> Result<()> {
+        let connection = self.database.connect()?;
+        connection.execute(
+            "UPDATE media_items SET last_seen_generation = ?3, in_scope = 0, updated_at = ?4
+             WHERE source_id = ?1 AND relative_path = ?2",
+            params![
+                source_id.to_string(),
+                path.to_string_lossy(),
+                scan_generation,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        connection.execute(
+            "UPDATE index_failures
+                SET resolved_at = ?3, resolution = 'excluded',
+                    retry_requested_at = NULL
+              WHERE source_id = ?1 AND relative_path = ?2
+                AND resolved_at IS NULL",
+            params![
+                source_id.to_string(),
+                path.to_string_lossy(),
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_lane_paused(&self, lane: &str, paused: bool) -> Result<QueueSnapshot> {
+        let key = match lane {
+            "local" => "local_lane_paused",
+            "embedding" => "embedding_lane_paused",
+            _ => return Err(RecallError::InvalidInput("Unknown indexing lane".into())),
+        };
+        let connection = self.database.connect()?;
+        connection.execute(
+            "UPDATE app_settings SET value = ?2, updated_at = ?3 WHERE key = ?1",
+            params![key, paused.to_string(), Utc::now().to_rfc3339()],
+        )?;
+        self.queue_snapshot()
+    }
+
+    pub fn lane_paused(&self, lane: &str) -> Result<bool> {
+        let key = match lane {
+            "local" => "local_lane_paused",
+            "embedding" => "embedding_lane_paused",
+            _ => return Err(RecallError::InvalidInput("Unknown indexing lane".into())),
+        };
+        let connection = self.database.connect()?;
+        connection
+            .query_row(
+                "SELECT value = 'true' FROM app_settings WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn set_source_paused(&self, id: Uuid, paused: bool) -> Result<Source> {
+        let connection = self.database.connect()?;
+        connection.execute(
+            "UPDATE sources SET indexing_paused = ?2 WHERE id = ?1",
+            params![id.to_string(), paused],
+        )?;
+        self.get_source(id)
+    }
+
+    pub fn reprioritize_source(&self, id: Uuid, priority: i32) -> Result<Source> {
+        let connection = self.database.connect()?;
+        connection.execute(
+            "UPDATE sources SET indexing_priority = ?2 WHERE id = ?1",
+            params![id.to_string(), priority],
+        )?;
+        self.get_source(id)
+    }
+
+    pub fn set_source_watch_active(&self, id: Uuid, active: bool) -> Result<()> {
+        let connection = self.database.connect()?;
+        connection.execute(
+            "UPDATE sources SET watch_active = ?2,
+                    last_monitor_error = CASE WHEN ?2 THEN NULL ELSE last_monitor_error END
+             WHERE id = ?1",
+            params![id.to_string(), active],
+        )?;
+        Ok(())
+    }
+
+    pub fn relocate_source(&self, id: Uuid, new_root: &Path) -> Result<Source> {
+        if !new_root.is_dir() {
+            return Err(RecallError::InvalidInput(
+                "The selected source must be an existing directory".into(),
+            ));
+        }
+        let root = new_root.canonicalize()?;
+        let connection = self.database.connect()?;
+        connection
+            .execute(
+                "UPDATE sources SET root_path = ?2, name = ?3, availability = 'online',
+                        watch_active = 0, last_monitor_error = NULL WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    root.to_string_lossy(),
+                    root.file_name()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or("Media")
+                ],
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::SqliteFailure(ref inner, _)
+                    if inner.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    RecallError::InvalidInput("That source folder is already registered".into())
+                }
+                other => other.into(),
+            })?;
+        self.get_source(id)
+    }
+
+    pub fn queue_snapshot(&self) -> Result<QueueSnapshot> {
+        let connection = self.database.connect()?;
+        let paused = |key: &str| -> Result<bool> {
+            Ok(connection.query_row(
+                "SELECT value = 'true' FROM app_settings WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )?)
+        };
+        let lane = |name: &str, is_paused: bool| -> Result<QueueLaneSnapshot> {
+            let count = |status: &str| -> Result<u64> {
+                Ok(connection.query_row(
+                    "SELECT COUNT(*) FROM indexing_work_items WHERE lane = ?1 AND status = ?2",
+                    params![name, status],
+                    |row| row.get(0),
+                )?)
+            };
+            Ok(QueueLaneSnapshot {
+                paused: is_paused,
+                queued: count("queued")?,
+                active: count("active")?,
+                completed: count("completed")?,
+                skipped: count("skipped")?,
+                failed: count("failed")?,
+            })
+        };
+        Ok(QueueSnapshot {
+            local: lane("local", paused("local_lane_paused")?)?,
+            embedding: lane("embedding", paused("embedding_lane_paused")?)?,
+            sources: self.list_sources()?,
+            active_issue_count: connection.query_row(
+                "SELECT COUNT(*) FROM index_failures WHERE resolved_at IS NULL",
+                [],
+                |row| row.get(0),
+            )?,
+        })
+    }
+
+    pub fn list_index_failures(
+        &self,
+        source_id: Option<Uuid>,
+        group_id: Option<Uuid>,
+        category: Option<&str>,
+        stage: Option<&str>,
+        include_resolved: bool,
+    ) -> Result<Vec<IndexFailure>> {
+        let connection = self.database.connect()?;
+        let mut statement = connection.prepare(
+            "SELECT failures.id, failures.source_id, sources.name, failures.media_id,
+                    failures.relative_path, failures.stage, failures.category,
+                    failures.diagnostic_code, failures.retryable, failures.occurrence_count,
+                    failures.first_seen_at, failures.last_seen_at, failures.file_size,
+                    failures.resolved_at, failures.resolution, failures.error
+             FROM index_failures failures
+             JOIN sources ON sources.id = failures.source_id
+             WHERE (?1 IS NULL OR failures.source_id = ?1)
+               AND (?2 IS NULL OR failures.category = ?2)
+               AND (?3 IS NULL OR failures.stage = ?3)
+               AND (?4 OR failures.resolved_at IS NULL)
+             ORDER BY failures.resolved_at IS NOT NULL, failures.last_seen_at DESC",
+        )?;
+        let failures = statement
+            .query_map(
+                params![
+                    source_id.map(|id| id.to_string()),
+                    category,
+                    stage,
+                    include_resolved
+                ],
+                |row| {
+                    Ok(IndexFailure {
+                        id: parse_uuid(row.get(0)?, 0)?,
+                        source_id: parse_uuid(row.get(1)?, 1)?,
+                        source_name: row.get(2)?,
+                        media_id: row
+                            .get::<_, Option<String>>(3)?
+                            .map(|value| parse_uuid(value, 3))
+                            .transpose()?,
+                        relative_path: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
+                        stage: row.get(5)?,
+                        category: row.get(6)?,
+                        diagnostic_code: row.get(7)?,
+                        retryable: row.get(8)?,
+                        occurrence_count: row.get(9)?,
+                        first_seen_at: parse_utc(row.get(10)?, 10)?,
+                        last_seen_at: parse_utc(row.get(11)?, 11)?,
+                        file_size: row.get(12)?,
+                        resolved_at: row
+                            .get::<_, Option<String>>(13)?
+                            .map(|value| parse_utc(value, 13))
+                            .transpose()?,
+                        resolution: row.get(14)?,
+                        error: row.get(15)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(RecallError::from)?;
+        if let Some(group_id) = group_id {
+            Ok(failures
+                .into_iter()
+                .filter(|failure| {
+                    failure.media_id.is_some_and(|media_id| {
+                        self.media_matches_group(media_id, group_id)
+                            .unwrap_or(false)
+                    })
+                })
+                .collect::<Vec<_>>())
+        } else {
+            Ok(failures)
+        }
+    }
+
+    pub fn record_index_failure(
+        &self,
+        source_id: Uuid,
+        media_id: Option<Uuid>,
+        relative_path: Option<&Path>,
+        stage: &str,
+        category: &str,
+        diagnostic_code: &str,
+        retryable: bool,
+        error: &str,
+    ) -> Result<()> {
+        let connection = self.database.connect()?;
+        let media = media_id.map(|id| id.to_string());
+        let path = relative_path.map(|path| path.to_string_lossy().into_owned());
+        let fingerprint: Option<(u64, String, String)> = media_id
+            .map(|id| {
+                connection
+                    .query_row(
+                        "SELECT file_size, modified_at, content_hash
+                         FROM media_items WHERE id = ?1",
+                        [id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()
+            })
+            .transpose()?
+            .flatten();
+        let existing: Option<String> = connection
+            .query_row(
+                "SELECT id FROM index_failures WHERE source_id = ?1
+                 AND IFNULL(media_id, '') = IFNULL(?2, '')
+                 AND IFNULL(relative_path, '') = IFNULL(?3, '')
+                 AND stage = ?4 AND resolved_at IS NULL",
+                params![source_id.to_string(), media, path, stage],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let now = Utc::now().to_rfc3339();
+        if let Some(id) = existing {
+            connection.execute(
+                "UPDATE index_failures SET occurrence_count = occurrence_count + 1,
+                        category = ?2, diagnostic_code = ?3, retryable = ?4,
+                        last_seen_at = ?5, error = ?6, file_size = ?7,
+                        modified_at = ?8, content_hash = ?9, retry_requested_at = NULL
+                  WHERE id = ?1",
+                params![
+                    id,
+                    category,
+                    diagnostic_code,
+                    retryable,
+                    now,
+                    error,
+                    fingerprint.as_ref().map(|value| value.0),
+                    fingerprint.as_ref().map(|value| value.1.as_str()),
+                    fingerprint.as_ref().map(|value| value.2.as_str())
+                ],
+            )?;
+        } else {
+            connection.execute(
+                "INSERT INTO index_failures(
+                    id, source_id, media_id, relative_path, stage, category, retryable,
+                    first_seen_at, last_seen_at, error, diagnostic_code, file_size,
+                    modified_at, content_hash
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    source_id.to_string(),
+                    media,
+                    path,
+                    stage,
+                    category,
+                    retryable,
+                    now,
+                    error,
+                    diagnostic_code,
+                    fingerprint.as_ref().map(|value| value.0),
+                    fingerprint.as_ref().map(|value| value.1.as_str()),
+                    fingerprint.as_ref().map(|value| value.2.as_str())
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn terminal_failure_paths(&self, source_id: Uuid) -> Result<HashSet<PathBuf>> {
+        let connection = self.database.connect()?;
+        let mut statement = connection.prepare(
+            "SELECT failures.relative_path
+             FROM index_failures failures
+             JOIN media_items media ON media.id = failures.media_id
+             WHERE failures.source_id = ?1
+               AND failures.resolved_at IS NULL
+               AND failures.retryable = 0
+               AND failures.retry_requested_at IS NULL
+               AND failures.file_size = media.file_size
+               AND failures.modified_at = media.modified_at
+               AND failures.content_hash = media.content_hash",
+        )?;
+        let paths = statement
+            .query_map([source_id.to_string()], |row| {
+                Ok(PathBuf::from(row.get::<_, String>(0)?))
+            })?
+            .collect::<rusqlite::Result<HashSet<_>>>()
+            .map_err(RecallError::from)?;
+        Ok(paths)
+    }
+
+    pub fn resolve_failures_for_media(
+        &self,
+        media_id: Uuid,
+        stage: Option<&str>,
+        resolution: &str,
+    ) -> Result<()> {
+        let connection = self.database.connect()?;
+        connection.execute(
+            "UPDATE index_failures
+                SET resolved_at = ?2, resolution = ?3, retry_requested_at = NULL
+              WHERE media_id = ?1 AND resolved_at IS NULL
+                AND (?4 IS NULL OR stage = ?4)",
+            params![
+                media_id.to_string(),
+                Utc::now().to_rfc3339(),
+                resolution,
+                stage
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn request_failure_retries(&self, failure_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        if failure_ids.is_empty() || failure_ids.len() > 500 {
+            return Err(RecallError::InvalidInput(
+                "select between 1 and 500 active issues to retry".into(),
+            ));
+        }
+        let mut connection = self.database.connect()?;
+        let transaction = connection.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let mut sources = HashSet::new();
+        for failure_id in failure_ids {
+            let source: Option<String> = transaction
+                .query_row(
+                    "SELECT source_id FROM index_failures
+                     WHERE id = ?1 AND resolved_at IS NULL",
+                    [failure_id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let source = source.ok_or_else(|| {
+                RecallError::NotFound(format!("active index failure {failure_id}"))
+            })?;
+            transaction.execute(
+                "UPDATE index_failures SET retry_requested_at = ?2 WHERE id = ?1",
+                params![failure_id.to_string(), now],
+            )?;
+            sources.insert(
+                Uuid::parse_str(&source)
+                    .map_err(|error| RecallError::Internal(error.to_string()))?,
+            );
+        }
+        transaction.commit()?;
+        let mut sources = sources.into_iter().collect::<Vec<_>>();
+        sources.sort_unstable();
+        Ok(sources)
+    }
 }
 
 fn usage_totals(connection: &rusqlite::Connection, predicate: &str) -> Result<ApiUsageTotals> {
@@ -1973,6 +2872,125 @@ fn checked_source_path(root: &Path, relative: &Path) -> Result<PathBuf> {
         ));
     }
     Ok(candidate)
+}
+
+fn normalize_relative_folder(root: &Path, relative: &Path) -> Result<PathBuf> {
+    if relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(RecallError::InvalidInput(
+            "Folder references must remain inside their source".into(),
+        ));
+    }
+    let normalized = relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(value) => Some(value),
+            _ => None,
+        })
+        .collect::<PathBuf>();
+    let canonical_root = root.canonicalize()?;
+    let candidate = canonical_root.join(&normalized);
+    if candidate.exists() {
+        let canonical = candidate.canonicalize()?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(RecallError::InvalidInput(
+                "Folder references cannot traverse a symlink outside their source".into(),
+            ));
+        }
+    }
+    Ok(normalized)
+}
+
+fn normalize_rules(
+    root: &Path,
+    rules: &[(PathBuf, SourceRuleAction)],
+) -> Result<Vec<(PathBuf, SourceRuleAction)>> {
+    rules
+        .iter()
+        .map(|(folder, action)| Ok((normalize_relative_folder(root, folder)?, *action)))
+        .collect()
+}
+
+fn path_is_within(path: &Path, folder: &Path) -> bool {
+    let path = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let folder = folder
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if folder.len() > path.len() {
+        return false;
+    }
+    path.iter().zip(folder.iter()).all(|(left, right)| {
+        if cfg!(target_os = "windows") {
+            left.eq_ignore_ascii_case(right)
+        } else {
+            left == right
+        }
+    })
+}
+
+fn rule_includes(path: &Path, rules: &[(PathBuf, SourceRuleAction)]) -> bool {
+    rules
+        .iter()
+        .filter(|(folder, _)| path_is_within(path, folder))
+        .max_by(|(left_folder, left_action), (right_folder, right_action)| {
+            left_folder
+                .components()
+                .count()
+                .cmp(&right_folder.components().count())
+                .then_with(|| {
+                    matches!(left_action, SourceRuleAction::Exclude)
+                        .cmp(&matches!(right_action, SourceRuleAction::Exclude))
+                })
+        })
+        .map_or(true, |(_, action)| {
+            matches!(action, SourceRuleAction::Include)
+        })
+}
+
+fn is_known_media_extension(extension: &str) -> bool {
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "avi"
+            | "m4v"
+            | "mp3"
+            | "wav"
+            | "flac"
+            | "m4a"
+            | "aac"
+            | "ogg"
+            | "opus"
+            | "aiff"
+            | "alac"
+            | "wma"
+            | "amr"
+    )
 }
 
 fn embedding_bytes(values: &[f32]) -> Vec<u8> {
@@ -2113,6 +3131,9 @@ fn row_to_source(row: &Row<'_>) -> rusqlite::Result<Source> {
             .map(|value| parse_utc(value, 6))
             .transpose()?,
         last_monitor_error: row.get(7)?,
+        watch_active: row.get(8)?,
+        indexing_paused: row.get(9)?,
+        indexing_priority: row.get(10)?,
     })
 }
 
@@ -2159,6 +3180,12 @@ fn row_to_media_summary_offset(row: &Row<'_>, offset: usize) -> rusqlite::Result
             .get::<_, Option<String>>(offset + 25)?
             .map(|value| parse_utc(value, offset + 25))
             .transpose()?,
+        in_scope: row.get(offset + 26)?,
+        user_note: row.get(offset + 27)?,
+        note_embedding_state: parse_note_embedding_state(
+            row.get::<_, String>(offset + 28)?,
+            offset + 28,
+        )?,
     })
 }
 
@@ -2213,6 +3240,14 @@ fn row_to_media_item(row: &Row<'_>) -> rusqlite::Result<MediaItem> {
             .map(|value| parse_utc(value, 41))
             .transpose()?,
         content_revision: row.get(42)?,
+        in_scope: row.get(43)?,
+        user_note: row.get(44)?,
+        note_revision: row.get(45)?,
+        note_updated_at: row
+            .get::<_, Option<String>>(46)?
+            .map(|value| parse_utc(value, 46))
+            .transpose()?,
+        note_embedding_state: parse_note_embedding_state(row.get::<_, String>(47)?, 47)?,
     })
 }
 
@@ -2321,6 +3356,14 @@ fn parse_source_availability(value: String, column: usize) -> rusqlite::Result<S
 
 fn parse_media_availability(value: String, column: usize) -> rusqlite::Result<MediaAvailability> {
     MediaAvailability::try_from(value.as_str())
+        .map_err(|error| conversion_error(column, Type::Text, std::io::Error::other(error)))
+}
+
+fn parse_note_embedding_state(
+    value: String,
+    column: usize,
+) -> rusqlite::Result<NoteEmbeddingState> {
+    NoteEmbeddingState::try_from(value.as_str())
         .map_err(|error| conversion_error(column, Type::Text, std::io::Error::other(error)))
 }
 
@@ -2914,5 +3957,203 @@ mod tests {
         assert!(repository
             .store_embedding(item.row_id, EmbeddingKind::Content, &[0.0; 4])
             .is_err());
+    }
+
+    #[test]
+    fn nested_source_rules_hide_and_restore_retained_items() {
+        let (_directory, repository, source) = test_repository();
+        let mut excluded = candidate(Utc::now(), "excluded");
+        excluded.relative_path = PathBuf::from("Trips/private/photo.jpg");
+        excluded.filename = "photo.jpg".into();
+        let excluded = repository.upsert_discovered(source.id, &excluded).unwrap();
+        let mut restored = candidate(Utc::now(), "restored");
+        restored.relative_path = PathBuf::from("Trips/private/keep/photo.jpg");
+        restored.filename = "photo.jpg".into();
+        let restored = repository.upsert_discovered(source.id, &restored).unwrap();
+
+        repository
+            .apply_source_rules(
+                source.id,
+                &[
+                    (PathBuf::from("Trips/private"), SourceRuleAction::Exclude),
+                    (
+                        PathBuf::from("Trips/private/keep"),
+                        SourceRuleAction::Include,
+                    ),
+                ],
+            )
+            .unwrap();
+
+        assert!(!repository.get_media(excluded.id).unwrap().in_scope);
+        assert!(repository.get_media(restored.id).unwrap().in_scope);
+        let visible = repository.list_media(None, None, 0, 10).unwrap();
+        assert_eq!(visible.items.len(), 1);
+        assert_eq!(visible.items[0].id, restored.id);
+    }
+
+    #[test]
+    fn folder_groups_scope_multiple_sources_without_owning_media() {
+        let (directory, repository, first_source) = test_repository();
+        let mut first = candidate(Utc::now(), "first");
+        first.relative_path = PathBuf::from("Selected/first.jpg");
+        first.filename = "first.jpg".into();
+        let first = repository
+            .upsert_discovered(first_source.id, &first)
+            .unwrap();
+        let second_root = directory.path().join("second");
+        std::fs::create_dir(&second_root).unwrap();
+        let second_source = repository.add_source(&second_root).unwrap();
+        let mut second = candidate(Utc::now(), "second");
+        second.relative_path = PathBuf::from("Selected/second.jpg");
+        second.filename = "second.jpg".into();
+        let second = repository
+            .upsert_discovered(second_source.id, &second)
+            .unwrap();
+        let group = repository.create_folder_group("Both").unwrap();
+        repository
+            .replace_folder_group_folders(
+                group.id,
+                &[
+                    FolderReference {
+                        source_id: first_source.id,
+                        relative_folder: PathBuf::from("Selected"),
+                    },
+                    FolderReference {
+                        source_id: second_source.id,
+                        relative_folder: PathBuf::from("Selected"),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let scoped = repository
+            .list_media_scoped(None, Some(group.id), None, 0, 10)
+            .unwrap();
+        assert_eq!(scoped.total, 2);
+        repository.delete_folder_group(group.id).unwrap();
+        assert_eq!(repository.get_media(first.id).unwrap().id, first.id);
+        assert_eq!(repository.get_media(second.id).unwrap().id, second.id);
+    }
+
+    #[test]
+    fn note_reembedding_keeps_old_vector_until_atomic_replacement() {
+        let (_directory, repository, source) = test_repository();
+        let item = repository
+            .upsert_discovered(source.id, &candidate(Utc::now(), "note-hash"))
+            .unwrap();
+        let input = EmbeddingUnitInput {
+            kind: EmbeddingKind::Metadata,
+            representation: "file_metadata",
+            source_role: "original",
+            modality: "text",
+            scope: "whole_file",
+            ordinal: 0,
+            start_ms: None,
+            end_ms: None,
+            input_mime_type: "text/plain",
+            input_hash: "old-note",
+            transform: EmbeddingTransform::Original,
+            strategy_version: 1,
+        };
+        let (unit_row_id, _) = repository
+            .ensure_embedding_unit(item.row_id, &input)
+            .unwrap();
+        let mut old_vector = vec![0.0; EMBEDDING_DIMENSIONS];
+        old_vector[4] = 1.0;
+        repository
+            .store_unit_embedding(
+                unit_row_id,
+                EmbeddingKind::Metadata,
+                input.input_hash,
+                &old_vector,
+            )
+            .unwrap();
+
+        let saved = repository
+            .save_media_note(item.id, "  remembered waterfall  ")
+            .unwrap();
+        assert_eq!(saved.user_note, "remembered waterfall");
+        assert_eq!(saved.note_embedding_state, NoteEmbeddingState::Pending);
+        let replacement = EmbeddingUnitInput {
+            input_hash: "new-note",
+            ..input
+        };
+        repository
+            .ensure_embedding_unit(item.row_id, &replacement)
+            .unwrap();
+        assert_eq!(
+            repository
+                .search_vectors(EmbeddingKind::Metadata, &old_vector, 1)
+                .unwrap()[0]
+                .media_row_id,
+            item.row_id
+        );
+
+        let mut new_vector = vec![0.0; EMBEDDING_DIMENSIONS];
+        new_vector[9] = 1.0;
+        repository
+            .store_unit_embedding(
+                unit_row_id,
+                EmbeddingKind::Metadata,
+                replacement.input_hash,
+                &new_vector,
+            )
+            .unwrap();
+        assert_eq!(
+            repository.get_media(item.id).unwrap().note_embedding_state,
+            NoteEmbeddingState::Current
+        );
+    }
+
+    #[test]
+    fn terminal_failure_stays_suppressed_until_explicit_retry_or_resolution() {
+        let (_directory, repository, source) = test_repository();
+        let media = candidate(Utc::now(), "terminal-hash");
+        let item = repository.upsert_discovered(source.id, &media).unwrap();
+        repository
+            .record_index_failure(
+                source.id,
+                Some(item.id),
+                Some(&media.relative_path),
+                "local",
+                "unreadable_file",
+                "decode_failed",
+                false,
+                "Couldn’t decode file",
+            )
+            .unwrap();
+
+        assert_eq!(
+            repository.terminal_failure_paths(source.id).unwrap(),
+            HashSet::from([media.relative_path.clone()])
+        );
+        assert_eq!(repository.queue_snapshot().unwrap().active_issue_count, 1);
+
+        assert_eq!(
+            repository
+                .request_failure_retries(&[repository
+                    .list_index_failures(None, None, None, None, false)
+                    .unwrap()[0]
+                    .id])
+                .unwrap(),
+            vec![source.id]
+        );
+        assert!(repository
+            .terminal_failure_paths(source.id)
+            .unwrap()
+            .is_empty());
+
+        repository
+            .resolve_failures_for_media(item.id, None, "indexed")
+            .unwrap();
+        assert!(repository
+            .list_index_failures(None, None, None, None, false)
+            .unwrap()
+            .is_empty());
+        let history = repository
+            .list_index_failures(None, None, None, None, true)
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].resolution.as_deref(), Some("indexed"));
     }
 }

@@ -23,6 +23,12 @@ There is no Python runtime, local HTTP server, PostgreSQL service, or ChromaDB.
 
 Recall never moves, renames, or modifies original media. It sends selected visual/audio content and normalized metadata fields to Google to generate embeddings. Video audio is embedded separately because Gemini's video embedding input ignores audio tracks. It does not send raw metadata dumps or application-local paths. Large media uses the Gemini Files API and is deleted after embedding (Google also automatically expires uploaded files).
 
+Recall is a reference-in-place semantic catalog. It does not provide lexical or
+offline search, OCR, tags, ratings, managed imports, file modification,
+original-file deletion, or an internal media viewer. Browsing, metadata
+extraction, and thumbnails work without a Gemini key; semantic search and
+embedding work remain pending until credentials are configured.
+
 The API key is sent to Rust once, stored directly in Windows Credential Manager or macOS Keychain, and never returned to frontend JavaScript or written to SQLite, local storage, settings JSON, logs, or command-line arguments. Developers and CI can supply `RECALL_GEMINI_API_KEY`; when present at application startup it overrides the stored credential for that process without being persisted by Recall.
 
 ## Supported formats
@@ -64,7 +70,7 @@ npm ci
 npm run tauri dev
 ```
 
-On first launch, choose the Gemini Embedding 2 vector size (768, 1,536, or 3,072), enter a Gemini API key in Settings, test the connection, then select a media folder. Recall scans recursively without following directory symlinks, extracts metadata and thumbnails, stores each returned vector immediately, and emits progressive UI updates.
+On first launch, select a media folder. Recall scans recursively without following directory symlinks, extracts metadata and thumbnails, and emits progressive UI updates. Configure Gemini Embedding 2 in Settings when semantic search is needed.
 
 For development, the key can be supplied without using the Settings UI:
 
@@ -115,7 +121,7 @@ Ordinary tests use local fixtures and mocks and never call Gemini.
 
 ### Embedding throughput strategy and benchmarks
 
-Indexing keeps up to 16 assets in flight while limiting metadata extraction, derivative generation, and FFmpeg work to four concurrent preparations. Completed micro-batches may overlap under a four-request background Gemini limit, with a separate global permit reserved for latency-sensitive queries. Concurrent metadata is coalesced into synchronous `batchEmbedContents` requests of up to 16 items; small JPEG/PNG inputs are coalesced into separate per-file embed requests without concatenating media. Queries bypass these queues. Scans of at least 1,000 assets embed the first 32 items interactively, then submit durable metadata jobs in groups of 512. Groups of 256 or more use Files API JSONL; smaller tails use inline async requests. Batch jobs and request hashes live in SQLite, are reconciled every 30 seconds, survive restart, reject stale results, and preserve per-item failures.
+Indexing keeps up to 16 assets in flight while limiting metadata extraction, derivative generation, and FFmpeg work to the machine's available parallelism, capped at eight concurrent preparations. Completed micro-batches may overlap under a four-request background Gemini limit, with a separate global permit reserved for latency-sensitive queries. Concurrent metadata is coalesced into synchronous `batchEmbedContents` requests of up to 16 items; small JPEG/PNG inputs are coalesced into separate per-file embed requests without concatenating media. Queries bypass these queues. Scans of at least 1,000 assets embed the first 32 items interactively, then submit durable metadata jobs in groups of 512. Groups of 256 or more use Files API JSONL; smaller tails use inline async requests. Batch jobs and request hashes live in SQLite, are reconciled every 30 seconds, survive restart, reject stale results, and preserve per-item failures.
 
 Run the repeatable local benchmark suite from the repository root:
 
@@ -123,7 +129,7 @@ Run the repeatable local benchmark suite from the repository root:
 .\scripts\benchmark-embeddings.ps1
 ```
 
-Reports and generated audio/video fixtures are written beneath the Git-ignored `.scratch` directory. The suite compares sequential versus four-worker preparation across the checked-in JPEG/GIF gallery and, when FFmpeg is available, generated WAV and MP4 fixtures. It also compares 64 sequential metadata calls with the 16-item synchronous micro-batcher. These are synthetic/local measurements, not provider latency claims. The ignored live Gemini test remains the provider contract check; use a separately budgeted gallery run to measure real request latency, quota behavior, cost, and retrieval quality at 768, 1,536, and 3,072 dimensions.
+Reports and generated audio/video fixtures are written beneath the Git-ignored `.scratch` directory. The suite compares sequential versus production-concurrency preparation across the checked-in JPEG/GIF gallery and, when FFmpeg is available, generated WAV and MP4 fixtures. Set `RECALL_BENCHMARK_WORKERS` to test an explicit worker count. The suite also compares 64 sequential metadata calls with the 16-item synchronous micro-batcher. These are synthetic/local measurements, not provider latency claims. The ignored live Gemini test remains the provider contract check; use a separately budgeted gallery run to measure real request latency, quota behavior, cost, and retrieval quality at 768, 1,536, and 3,072 dimensions.
 
 Pass `-FfmpegPath C:\path\to\ffmpeg.exe` for full modality preparation coverage. With `RECALL_GEMINI_API_KEY` set explicitly, pass `-LiveProvider` to run the single-request contract, a two-item async Batch API round trip, and a three-image cross-modal Recall@1 smoke benchmark. Live mode consumes API quota and may wait up to ten minutes for the Batch API job.
 
@@ -140,19 +146,27 @@ Remove-Item Env:RECALL_GEMINI_API_KEY
 
 ## Package
 
-After supplying matching Windows FFmpeg and FFprobe executables, use the packaging script so the NSIS installer always contains the media runtime. Release builds must be LGPL builds configured without `--enable-gpl` and `--enable-nonfree`, with the native `mpeg4` and `aac` encoders enabled:
+Windows releases use the immutable runtime definition in `scripts/ffmpeg-runtime.json`. It pins a BtbN x64 LGPL archive, release tag, archive layout, SHA-256, and exact build-recipe commit. The downloader rejects floating `latest` URLs, verifies the archive before extraction, then executes FFmpeg and FFprobe to confirm matching versions, LGPL configuration, and the native `mpeg4` and `aac` encoders.
 
-```powershell
-.\scripts\package-windows.ps1 `
-  -FfmpegPath C:\tools\ffmpeg\bin\ffmpeg.exe `
-  -FfprobePath C:\tools\ffmpeg\bin\ffprobe.exe `
-  -SourceArchivePath C:\tools\ffmpeg\ffmpeg-complete-source.zip `
-  -SourceUrl https://downloads.example.com/recall/ffmpeg-complete-source.zip
+Build the corresponding-source archive on Linux, WSL, or GitHub Actions with Docker, `jq`, and `zip` available:
+
+```bash
+bash scripts/build-ffmpeg-source-bundle.sh
 ```
 
-The source ZIP must contain the complete corresponding source for FFmpeg and every compiled dependency, plus patches and reproducible build instructions. Keep the same archive at `SourceUrl` for as long as that application release is distributed. The script verifies matching executable versions, rejects GPL/nonfree configurations, checks the required encoders, records SHA-256 hashes and build flags in `FFMPEG-PROVENANCE.json`, and bundles the license, build README, provenance, and source ZIP under `licenses`. Staged files are removed after the build.
+Then build the self-contained Windows installer. `SourceUrl` must be the permanent URL where that exact source ZIP will remain available:
 
-The common Gyan `full_build` installed by WinGet is GPL-enabled and is suitable for local development, but the release script intentionally rejects it. CI verifies the frontend and Rust test suite on Windows. Release artifacts still require signing when a certificate is available and a clean-machine smoke test covering installation, bundled-runtime detection, image/video/audio indexing, HEIC/AVIF decoding, real opt-in Gemini search, opening/revealing originals, and restart persistence.
+```powershell
+$manifest = Get-Content scripts/ffmpeg-runtime.json -Raw | ConvertFrom-Json
+$source = Join-Path ".scratch/ffmpeg-source" $manifest.windowsX64.source.assetName
+.\scripts\package-windows-online.ps1 `
+  -SourceArchivePath $source `
+  -SourceUrl "https://github.com/OWNER/REPOSITORY/releases/download/v0.1.0/$($manifest.windowsX64.source.assetName)"
+```
+
+The source builder checks out the pinned BtbN recipe commit and archives its content-addressed dependency source cache together with the patches and rebuild recipe. Packaging records the binary archive URL and SHA-256, executable hashes, complete FFmpeg configuration, recipe commit, source URL, and source ZIP hash in `FFMPEG-PROVENANCE.json`. The installer bundles FFmpeg, FFprobe, the license, build README, provenance, and source ZIP under its private resources; it does not install FFmpeg globally or modify `PATH`.
+
+Tagged GitHub releases build the source archive first, stage the verified runtime for the Windows Tauri build, and upload the same source ZIP beside the NSIS installer. A missing source artifact, changed runtime checksum, GPL/nonfree configuration, mismatched FFprobe, or missing encoder fails the release. The common Gyan `full_build` installed by WinGet remains suitable for local development but is intentionally rejected for redistribution. Release artifacts still require signing when a certificate is available and a clean-machine smoke test covering installation, bundled-runtime detection, image/video/audio indexing, HEIC/AVIF decoding, real opt-in Gemini search, opening/revealing originals, and restart persistence.
 
 ## Architecture
 

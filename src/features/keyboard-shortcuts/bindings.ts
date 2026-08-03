@@ -68,8 +68,8 @@ export const shortcutBindings: ShortcutBinding[] = [
   },
   {
     commandId: "item.preview",
-    description: "Open the Recall viewer",
-    gesture: "Enter / Space",
+    description: "Show the side inspector",
+    gesture: "Space",
     group: "Selected item",
     label: "Preview",
   },
@@ -90,7 +90,7 @@ export const shortcutBindings: ShortcutBinding[] = [
   {
     commandId: "item.openOriginal",
     description: "Open in the default application",
-    gesture: "Mod+Enter",
+    gesture: "Enter",
     group: "Selected item",
     label: "Open original",
   },

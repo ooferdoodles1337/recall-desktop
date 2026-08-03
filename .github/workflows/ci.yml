@@ -34,7 +34,39 @@ jobs:
       - name: Validate Windows packaging policy
         shell: pwsh
         run: |
-          [void][scriptblock]::Create((Get-Content scripts/package-windows.ps1 -Raw))
+          foreach ($script in @(
+            "scripts/fetch-ffmpeg-windows.ps1",
+            "scripts/package-windows.ps1",
+            "scripts/package-windows-online.ps1"
+          )) {
+            [void][scriptblock]::Create((Get-Content $script -Raw))
+          }
+          bash -n scripts/build-ffmpeg-source-bundle.sh
+          if ($LASTEXITCODE -ne 0) {
+            throw "FFmpeg source bundle script has invalid Bash syntax"
+          }
+
+          $manifest = Get-Content scripts/ffmpeg-runtime.json -Raw | ConvertFrom-Json
+          if ($manifest.schemaVersion -ne 1) {
+            throw "Unsupported FFmpeg manifest schema"
+          }
+          $binary = $manifest.windowsX64.binary
+          if ($binary.url -match "/latest/" -or $binary.url -notmatch "^https://") {
+            throw "FFmpeg binary URL must be immutable HTTPS"
+          }
+          if ($binary.sha256 -notmatch "^[a-fA-F0-9]{64}$") {
+            throw "FFmpeg binary SHA-256 is invalid"
+          }
+          if ($manifest.windowsX64.buildRecipe.commit -notmatch "^[a-fA-F0-9]{40}$") {
+            throw "FFmpeg build recipe commit is not pinned"
+          }
+          if ($manifest.windowsX64.buildRecipe.ffmpegCommit -notmatch "^[a-fA-F0-9]{40}$") {
+            throw "FFmpeg core commit is not pinned"
+          }
+          if ($manifest.windowsX64.source.assetName -notmatch "^[A-Za-z0-9._-]+\.zip$") {
+            throw "FFmpeg source asset name is unsafe"
+          }
+
           $config = Get-Content src-tauri/tauri.package-windows.conf.json -Raw | ConvertFrom-Json
           $required = @(
             "binaries/ffmpeg.exe",

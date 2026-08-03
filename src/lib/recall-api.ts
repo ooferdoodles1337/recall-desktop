@@ -36,8 +36,10 @@ export interface AppStatus {
 
 export interface MediaRuntimeInfo {
   available: boolean;
+  failedComponent: string | null;
   license: string | null;
   origin: "bundled" | "override" | "system" | null;
+  reinstallRequired: boolean;
   version: string | null;
 }
 
@@ -64,11 +66,14 @@ export interface Source {
   availability: "online" | "offline" | "degraded";
   createdAt: string;
   id: string;
+  indexingPaused: boolean;
+  indexingPriority: number;
   lastMonitorError: string | null;
   lastReconciledAt: string | null;
   lastScannedAt: string | null;
   name: string;
   rootPath: string;
+  watchActive: boolean;
 }
 
 export interface MediaSummary {
@@ -87,15 +92,18 @@ export interface MediaSummary {
   id: string;
   indexError: string | null;
   indexStatus: IndexStatus;
+  inScope: boolean;
   mediaType: MediaType;
   mimeType: string;
   missingSince: string | null;
+  noteEmbeddingState: "current" | "pending" | "embedding" | "failed";
   previewUrl: string | null;
   relativePath: string;
   sourceFormat: string;
   sourceId: string;
   thumbnailUrl: string | null;
   title?: string | null;
+  userNote: string;
   visualKind: VisualKind;
   width: number | null;
 }
@@ -107,6 +115,84 @@ export interface MediaDetail extends MediaSummary {
   latitude: number | null;
   longitude: number | null;
   modifiedAt: string;
+  noteRevision: number;
+  noteUpdatedAt: string | null;
+}
+
+export interface FolderReference {
+  relativeFolder: string;
+  sourceId: string;
+}
+
+export interface FolderGroup {
+  createdAt: string;
+  folders: FolderReference[];
+  id: string;
+  name: string;
+  updatedAt: string;
+}
+
+export interface SourceIndexRule {
+  action: "include" | "exclude";
+  id: string;
+  relativeFolder: string;
+  sourceId: string;
+}
+
+export interface RulePreview {
+  indexedItemsAffected: number;
+  sourceId: string;
+  supportedMediaCount: number;
+}
+
+export interface QueueLaneSnapshot {
+  active: number;
+  completed: number;
+  failed: number;
+  paused: boolean;
+  queued: number;
+  skipped: number;
+}
+
+export interface QueueSnapshot {
+  activeIssueCount: number;
+  embedding: QueueLaneSnapshot;
+  local: QueueLaneSnapshot;
+  sources: Source[];
+}
+
+export interface IndexFailure {
+  category: string;
+  diagnosticCode: string;
+  error: string;
+  fileSize: number | null;
+  firstSeenAt: string;
+  id: string;
+  lastSeenAt: string;
+  mediaId: string | null;
+  occurrenceCount: number;
+  relativePath: string | null;
+  resolution: string | null;
+  resolvedAt: string | null;
+  retryable: boolean;
+  sourceId: string;
+  sourceName: string;
+  stage: string;
+}
+
+export interface FailureFilters {
+  category?: string;
+  groupId?: string;
+  includeResolved?: boolean;
+  sourceId?: string;
+  stage?: string;
+}
+
+export interface RelocationPreview {
+  conflicts: string[];
+  exactMatches: number;
+  newRoot: string;
+  sourceId: string;
 }
 
 export interface Page<T> {
@@ -226,6 +312,8 @@ export const api = {
   testGemini: () => invoke<CredentialStatus>("test_gemini_connection"),
   removeGemini: () => invoke<CredentialStatus>("remove_gemini_settings"),
   chooseFolder: () => invoke<string | null>("choose_source_folder"),
+  chooseSubfolder: (sourceId: string) =>
+    invoke<string | null>("choose_source_subfolder", { sourceId }),
   addSource: (path: string) => invoke<Source>("add_source", { path }),
   sources: () => invoke<Source[]>("list_sources"),
   removeSource: (sourceId: string) =>
@@ -239,10 +327,17 @@ export const api = {
   operations: () => invoke<Operation[]>("list_recent_operations"),
   embeddingBatches: () => invoke<EmbeddingBatchJob[]>("list_embedding_batches"),
   apiUsage: () => invoke<ApiUsageSummary>("get_api_usage"),
-  media: (sourceId?: string, mediaType?: MediaType, offset = 0, limit = 100) =>
+  media: (
+    sourceId?: string,
+    mediaType?: MediaType,
+    offset = 0,
+    limit = 100,
+    groupId?: string
+  ) =>
     invoke<Page<MediaSummary>>("list_media", {
       input: {
         sourceId: sourceId ?? null,
+        groupId: groupId ?? null,
         mediaType: mediaType ?? null,
         offset,
         limit,
@@ -283,11 +378,14 @@ export const api = {
   revealAsset: (assetId: string) => invoke<void>("reveal_asset", { assetId }),
   reindexAsset: (assetId: string) =>
     invoke<Operation>("reindex_asset", { assetId }),
-  mediaAssetPath: (mediaId: string) =>
-    invoke<string>("get_media_asset_path", { mediaId }),
-  search: (query: string, mediaType?: MediaType) =>
+  search: (query: string, mediaType?: MediaType, groupId?: string) =>
     invoke<SearchResponse>("search_media", {
-      input: { query, mediaType: mediaType ?? null, limit: 60 },
+      input: {
+        query,
+        mediaType: mediaType ?? null,
+        groupId: groupId ?? null,
+        limit: 60,
+      },
     }),
   searchAssets: (query: string, assetType?: AssetType) =>
     invoke<AssetSearchResponse>("search_assets", {
@@ -300,6 +398,66 @@ export const api = {
     invoke<string>("copy_original_file", { mediaId }),
   copyOriginalPath: (mediaId: string) =>
     invoke<void>("copy_original_path", { mediaId }),
+  groups: () => invoke<FolderGroup[]>("list_folder_groups"),
+  createGroup: (name: string) =>
+    invoke<FolderGroup>("create_folder_group", { name }),
+  renameGroup: (groupId: string, name: string) =>
+    invoke<FolderGroup>("rename_folder_group", { groupId, name }),
+  replaceGroupFolders: (groupId: string, folders: FolderReference[]) =>
+    invoke<FolderGroup>("replace_folder_group_folders", {
+      groupId,
+      input: { folders },
+    }),
+  deleteGroup: (groupId: string) =>
+    invoke<void>("delete_folder_group", { groupId }),
+  sourceRules: (sourceId: string) =>
+    invoke<SourceIndexRule[]>("list_source_index_rules", { sourceId }),
+  previewSourceRules: (
+    sourceId: string,
+    rules: Pick<SourceIndexRule, "relativeFolder" | "action">[]
+  ) =>
+    invoke<RulePreview>("preview_source_index_rules", {
+      sourceId,
+      input: { rules },
+    }),
+  applySourceRules: (
+    sourceId: string,
+    rules: Pick<SourceIndexRule, "relativeFolder" | "action">[]
+  ) =>
+    invoke<SourceIndexRule[]>("apply_source_index_rules", {
+      sourceId,
+      input: { rules },
+    }),
+  queue: () => invoke<QueueSnapshot>("get_index_queue_snapshot"),
+  setLanePaused: (lane: "local" | "embedding", paused: boolean) =>
+    invoke<QueueSnapshot>("set_index_lane_paused", { lane, paused }),
+  setSourcePaused: (sourceId: string, paused: boolean) =>
+    invoke<Source>("set_source_indexing_paused", { sourceId, paused }),
+  reprioritizeSource: (sourceId: string, priority: number) =>
+    invoke<Source>("reprioritize_source", { sourceId, priority }),
+  failures: (filters: FailureFilters = {}) =>
+    invoke<IndexFailure[]>("list_index_failures", {
+      input: {
+        sourceId: filters.sourceId ?? null,
+        groupId: filters.groupId ?? null,
+        category: filters.category ?? null,
+        stage: filters.stage ?? null,
+        includeResolved: filters.includeResolved ?? false,
+      },
+    }),
+  retryFailures: (failureIds: string[]) =>
+    invoke<Operation[]>("retry_index_failures", {
+      input: { failureIds },
+    }),
+  saveMediaNote: (mediaId: string, note: string) =>
+    invoke<MediaDetail>("save_media_note", { mediaId, input: { note } }),
+  previewRelocation: (sourceId: string, newRoot: string) =>
+    invoke<RelocationPreview>("preview_source_relocation", {
+      sourceId,
+      newRoot,
+    }),
+  confirmRelocation: (sourceId: string, newRoot: string) =>
+    invoke<Source>("confirm_source_relocation", { sourceId, newRoot }),
 };
 
 export function thumbnailSource(path: string | null): string | null {

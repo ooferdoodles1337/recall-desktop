@@ -13,7 +13,11 @@ param(
 
     [string]$LicensePath,
 
-    [string]$BuildReadmePath
+    [string]$BuildReadmePath,
+
+    [string]$RuntimeManifestPath,
+
+    [switch]$StageOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,6 +42,49 @@ $workspace = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $ffmpeg = Resolve-PhysicalFilePath $FfmpegPath
 $ffprobe = Resolve-PhysicalFilePath $FfprobePath
 $sourceArchive = (Resolve-Path -LiteralPath $SourceArchivePath).Path
+$runtimeManifest = if ($RuntimeManifestPath) {
+    Get-Content -LiteralPath (Resolve-Path -LiteralPath $RuntimeManifestPath).Path -Raw |
+        ConvertFrom-Json
+} else {
+    $null
+}
+
+function Assert-CorrespondingSourceBundle {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [object]$RuntimeManifest
+    )
+
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $entries = @($archive.Entries.FullName)
+        foreach ($required in @("README.txt", "ffmpeg-runtime.json")) {
+            if ($required -notin $entries) {
+                throw "The corresponding-source bundle is missing '$required'."
+            }
+        }
+        if (-not ($entries | Where-Object { $_ -match "^downloads/.+\.tar\.xz$" })) {
+            throw "The corresponding-source bundle contains no dependency source snapshots."
+        }
+        if ($RuntimeManifest) {
+            $recipeCommit = $RuntimeManifest.windowsX64.buildRecipe.commit
+            $ffmpegCommit = $RuntimeManifest.windowsX64.buildRecipe.ffmpegCommit
+            foreach ($required in @(
+                "BtbN-FFmpeg-Builds-$recipeCommit.tar.gz",
+                "FFmpeg-$ffmpegCommit.tar.gz"
+            )) {
+                if ($required -notin $entries) {
+                    throw "The corresponding-source bundle is missing '$required'."
+                }
+            }
+        }
+    }
+    finally {
+        $archive.Dispose()
+    }
+}
 
 if (-not ($ffmpeg.EndsWith(".exe", [System.StringComparison]::OrdinalIgnoreCase))) {
     throw "FFmpeg must be a Windows executable."
@@ -51,9 +98,10 @@ if ((Split-Path -Parent $ffmpeg) -ne (Split-Path -Parent $ffprobe)) {
 if (-not ($sourceArchive.EndsWith(".zip", [System.StringComparison]::OrdinalIgnoreCase))) {
     throw "The complete corresponding-source bundle must be supplied as a .zip archive."
 }
-if ($SourceUrl.Scheme -notin @("https", "http")) {
-    throw "SourceUrl must be an HTTP(S) URL that remains available with the release."
+if ($SourceUrl.Scheme -ne "https") {
+    throw "SourceUrl must be a permanent HTTPS URL."
 }
+Assert-CorrespondingSourceBundle -Path $sourceArchive -RuntimeManifest $runtimeManifest
 
 $distributionRoot = Split-Path -Parent (Split-Path -Parent $ffmpeg)
 $license = if ($LicensePath) {
@@ -121,6 +169,23 @@ $provenance = [ordered]@{
         "FFMPEG-SOURCE.zip" = (Get-FileHash -LiteralPath $sourceArchive -Algorithm SHA256).Hash.ToLowerInvariant()
     }
 }
+if ($runtimeManifest) {
+    if ($runtimeManifest.schemaVersion -ne 1) {
+        throw "Unsupported FFmpeg runtime manifest schema: $($runtimeManifest.schemaVersion)"
+    }
+    $ffmpegCommit = $runtimeManifest.windowsX64.buildRecipe.ffmpegCommit
+    if (-not $ffmpegCommit -or -not $ffmpegVersion.Contains($ffmpegCommit.Substring(0, 10))) {
+        throw "The FFmpeg executable version does not match the pinned core commit."
+    }
+    $provenance.provider = $runtimeManifest.windowsX64.provider
+    $provenance.binaryArchive = [ordered]@{
+        releaseTag = $runtimeManifest.windowsX64.binary.releaseTag
+        name = $runtimeManifest.windowsX64.binary.assetName
+        url = $runtimeManifest.windowsX64.binary.url
+        sha256 = $runtimeManifest.windowsX64.binary.sha256
+    }
+    $provenance.buildRecipe = $runtimeManifest.windowsX64.buildRecipe
+}
 
 try {
     Copy-Item -LiteralPath $ffmpeg -Destination $stagedFfmpeg -Force
@@ -129,13 +194,19 @@ try {
     Copy-Item -LiteralPath $buildReadme -Destination $stagedReadme -Force
     Copy-Item -LiteralPath $sourceArchive -Destination $stagedSource -Force
     $provenance | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $stagedProvenance -Encoding utf8NoBOM
-    npm run tauri -- build --config src-tauri/tauri.package-windows.conf.json
+    if ($StageOnly) {
+        Write-Host "Staged verified FFmpeg release resources in $staging"
+    } else {
+        npm run tauri -- build --config src-tauri/tauri.package-windows.conf.json
+    }
 }
 finally {
-    Remove-Item -LiteralPath $stagedFfmpeg -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $stagedFfprobe -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $stagedLicense -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $stagedReadme -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $stagedSource -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $stagedProvenance -Force -ErrorAction SilentlyContinue
+    if (-not $StageOnly) {
+        Remove-Item -LiteralPath $stagedFfmpeg -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stagedFfprobe -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stagedLicense -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stagedReadme -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stagedSource -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stagedProvenance -Force -ErrorAction SilentlyContinue
+    }
 }
